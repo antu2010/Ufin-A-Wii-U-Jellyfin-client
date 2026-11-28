@@ -6,7 +6,7 @@ WIP jellyfin client for the Nintendo Wii U
 
 A native Jellyfin client for the Nintendo Wii U, because why not XD.
 
-**Latest release: v1.3.** Ufin is now out of beta!
+**Latest release: v1.3.5** Ufin is now out of beta!
 
 >Music, video playback and Live TV have been confirmed working on real Wii U hardware.
 >
@@ -76,7 +76,7 @@ A native Jellyfin client for the Nintendo Wii U, because why not XD.
 * ✅ Change audio and subtitle tracks from the movie remote
 * ✅ Access the Up Next queue on the GamePad during movie playback
 * ✅ Additional music visualizer styles: Classic, 3D Terrain, Radial and Wave
-* ❌ Sync Play
+* ✅ Sync Play
 * ❌ Wii U system inspired UI theme
 
 ### Implemented, but not yet fully tested on real hardware
