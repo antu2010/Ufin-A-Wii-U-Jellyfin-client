@@ -1,6 +1,6 @@
 # Ufin - A Wii U Jellyfin client
 
-WIP jellyfin client for the Nintendo Wii U
+jellyfin client for the Nintendo Wii U
 
 ---
 
