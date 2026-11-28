@@ -24,6 +24,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <cstdio>
 #include <memory>
 #include <mutex>
@@ -49,6 +50,9 @@
 #include "item_labels.h"
 #include "library_logic.h"
 #include "jellyfin_client.h"
+#include "net_time.h"
+#include "syncplay.h"
+#include "syncplay_net.h"
 #include "play_queue.h"
 #include "user_queue.h"
 #include "playback_logic.h"
@@ -72,7 +76,7 @@
 // level's list and selection, so B goes back instantly to exactly where
 // you were instead of re-fetching (and losing your place).
 struct Frame {
-    enum class Kind { Views, Items, LiveTv, Search, Settings, Resume, NextUp, Favorites };
+    enum class Kind { Views, Items, LiveTv, Search, Settings, Resume, NextUp, Favorites, SyncPlay };
     Kind kind = Kind::Views;
     std::string id;     // parent id for Items, the search term for Search
     std::string title;  // header / breadcrumb
@@ -290,6 +294,7 @@ static bool loadFrame(JellyfinClient& client, Frame& f) {
         case Frame::Kind::LiveTv: ok = client.getLiveTvChannels(f.items); break;
         case Frame::Kind::Search: ok = client.search(f.id, f.items); break;
         case Frame::Kind::Settings: ok = true; break; // built by the app, not the server
+        case Frame::Kind::SyncPlay: ok = true; break; // ditto: the rows come from the SyncPlay engine
     }
     if (f.selected >= (int)f.items.size()) f.selected = (int)f.items.size() - 1;
     if (f.selected < 0) f.selected = 0;
@@ -757,6 +762,7 @@ static QueueUi g_qui;
 // Quality chosen from the movie remote's settings flyout: for what is playing now (and the rest of the queue), never
 // saved. -1 = the Settings choice. Reset when playback ends (App::finishPlayback).
 static int g_sessionQuality = -1;
+static int g_sessionScale = -1; // Fit / Stretch picked in the movie remote's flyout (-1 = the Settings value), like g_sessionQuality
 // Set by the remote's Queue flyout "Play now" on a video: the video was stopped on purpose so the queued item starts.
 static bool g_videoSkipped = false;
 
@@ -768,6 +774,57 @@ static void applyQualityPreset(VideoStreamOptions& o, int index) {
     o.height = t[index].height;
     o.width = videosize::forHeight(t[index].height).width;
 }
+
+// SyncPlay ("watch together"): one Engine (the group rules, syncplay.h) and one Net (the socket and REST worker,
+// syncplay_net.h) for the whole app. The Net starts the first time the SyncPlay page is opened, so nobody who
+// never uses it opens a socket. The Engine's clock is nettime::nowMs(), the same one the Net measures with.
+struct SyncHub {
+    syncplay::Engine engine;
+    syncplay::Net net;
+    bool started = false;
+    syncplay::PlayerAction pendingLoad; // a Load the player loop took but nobody has played yet
+    bool hasPendingLoad = false;
+    // Why the last synced player ended (set by playItem, read by App::runSyncPlayback).
+    enum class End { User, Switch, GroupStopped } end = End::User;
+
+    static double nowMs() { return (double)nettime::nowMs(); }
+
+    void applyConfig(const UfinConfig& cfg) {
+        syncplay::Settings st;
+        st.ignoreWait = cfg.syncplayIgnoreWait;
+        st.driftSeekSeconds = (double)cfg.syncplayDriftSeconds;
+        engine.configure(st);
+    }
+    // Opens the socket for this sign-in (again, if the sign-in changed).
+    void start(const JellyfinClient& client, const UfinConfig& cfg) {
+        applyConfig(cfg);
+        if (started) return;
+        syncplay::NetConfig nc;
+        nc.host = client.host();
+        nc.port = client.port();
+        nc.authHeader = client.requestHeader();
+        nc.token = client.accessToken();
+        nc.deviceId = client.deviceId();
+        started = net.start(nc);
+    }
+    // Sign-out / exit: the socket closing is what tells the server this member is gone.
+    void stop() {
+        if (started) {
+            if (engine.inGroup()) engine.leaveGroup();
+            net.pump(engine, nowMs()); // (hands the Leave to the worker; best effort, the socket closing does the same)
+            net.stop();
+        }
+        started = false;
+        hasPendingLoad = false;
+        engine = syncplay::Engine();
+    }
+    void pump() {
+        if (!started) return;
+        net.pump(engine, nowMs());
+        for (const std::string& l : engine.takeTrace()) OSReport("Ufin: SyncPlay: %s\n", l.c_str()); // the log is how a bad session gets diagnosed
+    }
+};
+static SyncHub g_sync;
 
 // Reads the GamePad for Player many times a second (which also keeps
 // ProcUI serviced -- pressing HOME mid-playback otherwise leaves the
@@ -791,6 +848,42 @@ struct PlaybackControl {
 
     double pendingDelta = 0.0;
     OSTime lastSkipPress = 0;
+
+    // Chapter hopping (L / R on any controller with them, and the two small buttons on the movie remote).
+    // Like the -10 / +30 skips, hops are collected for SEEK_COMMIT_MS before one seek is made: pressing Next
+    // three times lands on the third following chapter with a single transcode restart, and each press is
+    // worked out from the chapter the previous one chose, not from the (lagging) playback position.
+    // The list belongs to the item being played (playItem points it at its own
+    // VideoInfo), so it can never carry over to another item.
+    const chapters::List* chapters = nullptr;
+    chapters::HopCollector chapterHops; // (the collecting and the "where does Next land" rules live in chapters.h, host-tested)
+    bool hasChapters() const { return isVideo && canSeekAndPause && chapters && chapters::navigable(*chapters); }
+
+    // A -10 / +30 skip. Whichever of skip and chapter hop was pressed last decides the seek, so the two
+    // never add up into a position nobody asked for.
+    void addSkip(double deltaSeconds) {
+        pendingDelta += deltaSeconds;
+        chapterHops.cancel();
+        lastSkipPress = OSGetTime();
+    }
+    // dir > 0: next chapter, dir < 0: previous (see chapters.h for where each lands).
+    void hopChapter(int dir) {
+        if (!hasChapters()) return;
+        // Where a hop starts from when none is being collected: the position, including any -10 / +30 skip
+        // still being collected (which the hop then replaces).
+        const double here = clampSeek(player ? player->positionSeconds() : 0.0, pendingDelta, durationSeconds);
+        double target = 0.0;
+        if (!chapterHops.hop(*chapters, dir, here, nowMs(), target)) {
+            notice = "Last chapter";
+            noticeAt = OSGetTime();
+            return;
+        }
+        pendingDelta = 0.0;
+        // Say where this is going. `target` is on a chapter start, so indexAt names that chapter.
+        notice = chapters::label(*chapters, chapters::indexAt(*chapters, target));
+        noticeAt = OSGetTime();
+    }
+    static double nowMs() { return (double)OSTicksToMilliseconds(OSGetTime()); }
     OSTime lastInteraction = 0;   // any press: shows the HUD for a while
     int trackStep = 0;            // set when L/R ended the track: -1 previous, +1 next
     PlayQueue* queue = nullptr;   // the music queue being played (inQueue), for the Shuffle / Repeat buttons
@@ -807,11 +900,92 @@ struct PlaybackControl {
     int vsCursor = 0;
     int qualityIndex = -1;       // the preset in use (-1 = custom)
     bool qualityChanged = false; // out: playItem applies qualityIndex to the next stream request
+    videoscale::Mode scaleMode = videoscale::kDefault; // what is shown now (the flyout's Aspect row)
     std::string vsToast;
     OSTime vsToastAt = 0;
     bool gearLatch = false;
     int vsCount() const { int n = 0; quality::presets(n); return n; }
     bool remoteVideo() const { return isVideo && tvOnlyMode && canSeekAndPause; }
+
+    // --- SyncPlay: the group drives this player (inert unless syncMode; syncplay.h has the rules) ---
+    // Playback is started held (PlayOptions::startPaused); the group says when to let go. Pause, play and
+    // seeking go to the group instead of the player, and come back as commands every member (this one too) obeys.
+    bool syncMode = false;
+    bool syncReady = false;       // the stream is up (the start-up buffer or a rebuffer is done)
+    bool syncFromEngine = false;  // the restart in progress was the group's doing, not ours (a track change is ours)
+    bool syncSwitch = false;      // the group moved on to another item: this player ends without telling it
+    bool syncStopped = false;     // the group stopped
+    std::deque<PlayerCommand> syncCmds; // several actions can arrive in one frame; the player takes one per poll
+
+    syncplay::PlayerView syncView() const {
+        syncplay::PlayerView v;
+        v.watching = true;
+        v.ready = syncReady;
+        v.paused = player ? player->isPaused() : false;
+        v.positionSeconds = player ? player->positionSeconds() : 0.0;
+        return v;
+    }
+
+    // Every frame: hand the network's news to the engine, let it run its clock, and turn what it wants into commands.
+    PlayerCommand syncService() {
+        syncplay::Engine& e = g_sync.engine;
+        const double now = SyncHub::nowMs();
+        g_sync.pump();
+        e.tick(syncView(), now);
+        for (const std::string& n : e.takeNotices()) { notice = n; noticeAt = OSGetTime(); }
+        syncplay::PlayerAction a;
+        // Until the stream is up only "end this" actions are taken: Resume / Pause / Seek stay queued in the engine
+        // (the start-up checks call poll() too, and a Seek then would be thrown away by the restart it causes).
+        while (e.nextAction(a, !syncReady)) {
+            switch (a.kind) {
+                case syncplay::PlayerAction::Kind::Load:
+                    g_sync.pendingLoad = a;
+                    g_sync.hasPendingLoad = true;
+                    syncSwitch = true;
+                    syncCmds.clear();
+                    syncCmds.push_back(PlayerCommand::stop());
+                    break;
+                case syncplay::PlayerAction::Kind::Stop:
+                    syncStopped = true;
+                    syncCmds.clear();
+                    syncCmds.push_back(PlayerCommand::stop());
+                    break;
+                case syncplay::PlayerAction::Kind::Resume: syncCmds.push_back(PlayerCommand::setPaused(false)); break;
+                case syncplay::PlayerAction::Kind::Pause: syncCmds.push_back(PlayerCommand::setPaused(true)); break;
+                case syncplay::PlayerAction::Kind::Seek:
+                    syncFromEngine = true;
+                    syncCmds.push_back(PlayerCommand::seekTo(a.seconds));
+                    break;
+            }
+        }
+        if (syncCmds.empty()) return PlayerCommand::none();
+        PlayerCommand c = syncCmds.front();
+        syncCmds.pop_front();
+        return c;
+    }
+
+    // What the user's own presses mean in a group: pause and seeking are the group's to decide.
+    PlayerCommand syncTranslate(const PlayerCommand& c) {
+        syncplay::Engine& e = g_sync.engine;
+        if (c.kind == PlayerCommand::Kind::TogglePause) {
+            e.requestTogglePause(SyncHub::nowMs());
+            return PlayerCommand::none();
+        }
+        // (A track or quality change also restarts the stream, but only for this member: it goes through.)
+        if (c.kind == PlayerCommand::Kind::SeekTo && !tracksChanged && !qualityChanged) {
+            e.requestSeek(c.seconds, SyncHub::nowMs());
+            return PlayerCommand::none();
+        }
+        return c;
+    }
+
+    // Previous / next item for the whole group (the keys a music queue uses for the same).
+    void syncStep(int dir, const char* what) {
+        if (dir > 0) g_sync.engine.requestNext();
+        else g_sync.engine.requestPrevious();
+        notice = what;
+        noticeAt = OSGetTime();
+    }
     bool queueTapLatch = false;   // a finger on the Queue button (one tap = one toggle)
 
     // Audio & subtitles panel (Y). Changing a track restarts the stream
@@ -943,15 +1117,24 @@ struct PlaybackControl {
             out = PlayerCommand::seekTo(player ? player->positionSeconds() : 0.0);
             return true;
         };
+        // Fit -> Stretch -> Force 16:9 -> Force 4:3 (the arrows step either way, A goes on). Applied by the player at once: no restart, and
+        // kept for the following episodes of this play like the quality choice.
+        auto stepAspect = [&](int dir) {
+            scaleMode = videoscale::step(scaleMode, dir);
+            g_sessionScale = (int)scaleMode;
+            out = PlayerCommand::setScaleMode(scaleMode);
+        };
         if ((t & (VPAD_BUTTON_B | VPAD_BUTTON_Y)) || gearTap) { vsOpen = false; return true; }
         if (t & BTN_UP) vsCursor = std::max(0, vsCursor - 1);
-        else if (t & BTN_DOWN) vsCursor = std::min(nq + 1, vsCursor + 1);
+        else if (t & BTN_DOWN) vsCursor = std::min(nq + 2, vsCursor + 1);
         else if (t & (BTN_LEFT | BTN_RIGHT)) {
             const int dir = (t & BTN_RIGHT) ? 1 : -1;
             if (vsCursor == nq) stepAudio(dir);
             else if (vsCursor == nq + 1) stepSubs(dir);
+            else if (vsCursor == nq + 2) stepAspect(dir);
         } else if (t & VPAD_BUTTON_A) {
             if (vsCursor < nq) chooseQuality(vsCursor);
+            else if (vsCursor == nq + 2) stepAspect(1);
         } else if (tap) {
             const int hit = ui::hitTestVideoSettings(in.touchX, in.touchY, nq);
             if (hit == -1) vsOpen = false;
@@ -960,6 +1143,7 @@ struct PlaybackControl {
             else if (hit == 101) { vsCursor = nq; stepAudio(1); }
             else if (hit == 102) { vsCursor = nq + 1; stepSubs(-1); }
             else if (hit == 103) { vsCursor = nq + 1; stepSubs(1); }
+            else if (hit == 104 || hit == 105) { vsCursor = nq + 2; stepAspect(hit == 105 ? 1 : -1); }
         }
         return true;
     }
@@ -973,6 +1157,7 @@ struct PlaybackControl {
         v.quality = qualityIndex;
         v.cursor = vsCursor;
         v.toast = vsToast;
+        v.aspectLabel = videoscale::displayName(scaleMode);
         if (tracks) {
             v.hasAudio = tracks->audioTracks.size() > 1;
             v.hasSubtitles = !tracks->subtitleTracks.empty();
@@ -982,6 +1167,13 @@ struct PlaybackControl {
     }
 
     PlayerCommand poll() {
+        if (!syncMode) return pollLocal();
+        const PlayerCommand fromGroup = syncService();
+        if (fromGroup.kind != PlayerCommand::Kind::None) return fromGroup;
+        return syncTranslate(pollLocal());
+    }
+
+    PlayerCommand pollLocal() {
         if (!procRunningTracked()) return PlayerCommand::stop();
         const input::State in = input::read();
         const uint32_t t = in.trigger;
@@ -1017,7 +1209,7 @@ struct PlaybackControl {
         // The Queue flyout / Add to Queue browser (music Now Playing, and the movie remote) own the controls while they
         // are open (B closes them instead of stopping, the D-pad moves in them), so nothing reaches the player behind
         // them. D-pad Up (or a tap on the Queue button) opens the flyout; nothing else used Up before.
-        if (client && ((inQueue && !isVideo) || remoteVideo())) {
+        if (client && !syncMode && ((inQueue && !isVideo) || remoteVideo())) {
             const bool onButton = in.touched && ui::npQueueRect().contains(in.touchX, in.touchY);
             if (g_qui.modal()) {
                 queueTapLatch = onButton; // (a finger that closed it on the button must not reopen it)
@@ -1080,6 +1272,7 @@ struct PlaybackControl {
                 }
                 scrubbing = false;
                 pendingDelta = 0.0;
+                chapterHops.cancel();
                 return PlayerCommand::seekTo(std::max(0.0, std::min(scrubSeconds, durationSeconds)));
             }
             if (in.touched && !scrubPrevTouched && ui::npProgressRect().contains(in.touchX, in.touchY)) {
@@ -1101,26 +1294,27 @@ struct PlaybackControl {
         }
         int touchHit = (nowPlayingShown && in.touched) ? ui::hitTestNowPlaying(in.touchX, in.touchY) : -1;
         if (touchHit < 0 && inQueue && !isVideo && in.touched) touchHit = ui::hitTestNowPlayingToggles(in.touchX, in.touchY);
+        if (touchHit < 0 && nowPlayingShown && hasChapters() && in.touched) touchHit = ui::hitTestNowPlayingToggles(in.touchX, in.touchY);
         if (touchHit < 0 && !isVideo && in.touched) touchHit = ui::hitTestNowPlayingLyrics(in.touchX, in.touchY);
         if (touchHit >= 0 && touchHit != touchLastHit) {
             touchLastHit = touchHit;
             switch ((ui::NpButton)touchHit) {
                 case ui::NpButton::SeekBack:
-                    if (canSeekAndPause) { pendingDelta -= SKIP_BACK_SECONDS; lastSkipPress = OSGetTime(); }
+                    if (canSeekAndPause) addSkip(-SKIP_BACK_SECONDS);
                     break;
                 case ui::NpButton::PlayPause:
                     if (canSeekAndPause) return PlayerCommand::togglePause();
                     break;
                 case ui::NpButton::SeekForward:
-                    if (canSeekAndPause) { pendingDelta += SKIP_FORWARD_SECONDS; lastSkipPress = OSGetTime(); }
+                    if (canSeekAndPause) addSkip(SKIP_FORWARD_SECONDS);
                     break;
                 case ui::NpButton::Stop:
                     return PlayerCommand::stop();
-                case ui::NpButton::Shuffle:
-                    toggleShuffle();
+                case ui::NpButton::Shuffle: // (= ChapterPrev: the movie remote shows chapter buttons in these two slots)
+                    if (isVideo) hopChapter(-1); else toggleShuffle();
                     break;
-                case ui::NpButton::Repeat:
-                    cycleRepeat();
+                case ui::NpButton::Repeat:  // (= ChapterNext)
+                    if (isVideo) hopChapter(1); else cycleRepeat();
                     break;
                 case ui::NpButton::Lyrics:
                     toggleLyrics();
@@ -1145,6 +1339,12 @@ struct PlaybackControl {
             trackMenu = true;
             return PlayerCommand::none();
         }
+        if (syncMode) {
+            // ZL / ZR always step the group's queue; L / R do too, unless the video has chapters (they hop those).
+            const bool chapterKeys = hasChapters();
+            if ((t & VPAD_BUTTON_ZR) || (!chapterKeys && (t & VPAD_BUTTON_R))) syncStep(1, "Next");
+            else if ((t & VPAD_BUTTON_ZL) || (!chapterKeys && (t & VPAD_BUTTON_L))) syncStep(-1, "Previous");
+        }
         if (inQueue && (t & (VPAD_BUTTON_R | VPAD_BUTTON_ZR))) {
             trackStep = 1;
             return PlayerCommand::stop();
@@ -1157,14 +1357,28 @@ struct PlaybackControl {
             if (t & VPAD_BUTTON_A) { padPress(ui::NpButton::PlayPause); return PlayerCommand::togglePause(); }
             if (t & BTN_LEFT) {
                 padPress(ui::NpButton::SeekBack);
-                pendingDelta -= SKIP_BACK_SECONDS;
-                lastSkipPress = OSGetTime();
+                addSkip(-SKIP_BACK_SECONDS);
             } else if (t & BTN_RIGHT) {
                 padPress(ui::NpButton::SeekForward);
-                pendingDelta += SKIP_FORWARD_SECONDS;
-                lastSkipPress = OSGetTime();
+                addSkip(SKIP_FORWARD_SECONDS);
             }
         }
+        // Chapters: L / ZL previous, R / ZR next. `t` holds press edges only, so holding a button hops once.
+        // (A video queued behind a music queue's L / R above is not a thing: queues are music, and those
+        // buttons already returned there.)
+        if (hasChapters()) {
+            // In a group ZL / ZR belong to the queue (above), so only L / R hop chapters.
+            const uint32_t nextKeys = syncMode ? (uint32_t)VPAD_BUTTON_R : (uint32_t)(VPAD_BUTTON_R | VPAD_BUTTON_ZR);
+            const uint32_t prevKeys = syncMode ? (uint32_t)VPAD_BUTTON_L : (uint32_t)(VPAD_BUTTON_L | VPAD_BUTTON_ZL);
+            if (t & nextKeys) {
+                padPress(ui::NpButton::Repeat);
+                hopChapter(1);
+            } else if (t & prevKeys) {
+                padPress(ui::NpButton::Shuffle);
+                hopChapter(-1);
+            }
+        }
+        if (chapterHops.due(nowMs(), SEEK_COMMIT_MS)) return PlayerCommand::seekTo(chapterHops.take());
         if (pendingDelta != 0.0 && OSTicksToMilliseconds(OSGetTime() - lastSkipPress) >= SEEK_COMMIT_MS) {
             double target = clampSeek(player ? player->positionSeconds() : 0.0, pendingDelta, durationSeconds);
             pendingDelta = 0.0;
@@ -1326,13 +1540,34 @@ static void applyQueueModel(ui::NowPlayingModel& np, const QueueInfo* info) {
     }
 }
 
+// SyncPlay on the playback screens: where the group is (and how many are in it), and the keys that differ.
+static std::string syncStatusLine() {
+    const syncplay::Engine& e = g_sync.engine;
+    std::string t = "SyncPlay: " + e.statusText();
+    if (!e.group().participants.empty()) t += "  |  " + std::to_string(e.group().participants.size()) + " watching";
+    return t;
+}
+static std::string syncSubtitle(const PlaybackControl& c, const std::string& base) {
+    if (!c.syncMode) return base;
+    return base.empty() ? syncStatusLine() : base + "  |  " + syncStatusLine();
+}
+// In a group the queue belongs to the group: the local Queue flyout, Shuffle and Repeat go, ZL / ZR step it.
+static void syncHints(const PlaybackControl& c, std::vector<ui::Hint>& h) {
+    if (!c.syncMode) return;
+    for (size_t i = h.size(); i-- > 0;)
+        if (h[i].button == "Up" || h[i].button == "X" || h[i].button == "Y" || (h[i].button == "L R" && h[i].label == "Prev / Next"))
+            if (h[i].label == "Queue" || h[i].label == "Shuffle" || h[i].label == "Repeat" || h[i].label == "Prev / Next") h.erase(h.begin() + (long)i);
+    h.insert(h.begin() + (h.empty() ? 0 : 1), ui::Hint{"ZL ZR", "Prev / Next"});
+}
+
 // Plays one item start to finish (or until B), handling Live TV tuning,
 // seeks (each one restarts the transcode), the on-screen HUD / Now
 // Playing screen, and Jellyfin progress reporting. Returns the player
 // result and fills errorMessage on PlayResult::Error.
 static PlayResult playItem(JellyfinClient& client, const UfinConfig& cfg, const JellyfinItem& picked,
                            std::string& errorMessage, QueueInfo* queue = nullptr, double startAtSeconds = 0.0,
-                           TrackPrefs* prefs = nullptr) {
+                           TrackPrefs* prefs = nullptr, bool syncItem = false) {
+    // syncItem: played for a SyncPlay group -- started held, and the group decides when to go (PlaybackControl::syncMode).
     const bool isAudio = (picked.type == "Audio");
     const bool isLive = (picked.type == "TvChannel");
     ArtworkThemeScope artworkTheme; // (the theme goes back to the selected palette however playback ends)
@@ -1362,6 +1597,9 @@ static PlayResult playItem(JellyfinClient& client, const UfinConfig& cfg, const 
     double durationSeconds = picked.runTimeTicks > 0 ? picked.runTimeTicks / 10000000.0 : 0.0;
     PlayOptions playOptions;
     playOptions.allowUnalignedVideoGeometry = cfg.allowUnalignedVideoGeometry;
+    playOptions.startPaused = syncItem;
+    // Fit / Stretch: the Settings value, unless the movie remote's flyout changed it earlier in this play.
+    playOptions.scaleMode = g_sessionScale >= 0 ? (videoscale::Mode)g_sessionScale : cfg.videoScaling;
     playOptions.maxBufferedPacketBytes = (size_t)cfg.videoBufferMiB * 1024u * 1024u; // 0 = automatic
     playOptions.videoQueueFrames = (size_t)cfg.videoQueueFrames;                      // 0 = automatic
     PlaybackIds ids;
@@ -1427,13 +1665,16 @@ static PlayResult playItem(JellyfinClient& client, const UfinConfig& cfg, const 
     control.canSeekAndPause = !isLive;
     control.inQueue = (queue != nullptr);
     control.client = &client;
+    control.scaleMode = playOptions.scaleMode;
     control.qualityIndex = g_sessionQuality >= 0 ? g_sessionQuality : quality::indexFor(videoOptions.videoBitrate, videoOptions.height);
     control.queue = queue ? queue->q : nullptr;
     control.isVideo = !isAudio;
+    control.syncMode = syncItem;
     lyrics::Lyrics songLyrics; // music: fetched now (one small request); none = the Lyrics button stays greyed
     if (isAudio && client.getLyrics(picked.id, songLyrics)) control.lyrics = &songLyrics;
     if (!isAudio && !isLive) {
         control.tracks = &info;
+        control.chapters = &info.chapters; // this item's own list: getVideoInfo (above) filled it, a new item starts from a fresh VideoInfo
         control.audioIndex = info.defaultAudioIndex;
         control.subtitleIndex = info.defaultSubtitleIndex;
         if (promptChosen) {
@@ -1468,6 +1709,19 @@ static PlayResult playItem(JellyfinClient& client, const UfinConfig& cfg, const 
         showBusy(isLive ? "Tuning" : "Loading", {title, "", line});
     };
 
+    if (syncItem) {
+        // The stream coming up (or back from a rebuffer) is what the group waits for.
+        playOptions.onPlaybackState = [&](PlaybackState, PlaybackState to, double) {
+            if (to == PlaybackState::Playing) {
+                control.syncReady = true;
+                g_sync.engine.playerReady(control.syncView(), SyncHub::nowMs());
+            } else if (to == PlaybackState::Buffering) {
+                control.syncReady = false;
+                g_sync.engine.playerBuffering(control.syncView(), SyncHub::nowMs());
+            }
+        };
+    }
+
     // Video: every frame is drawn as the underlay of an app frame with
     // the HUD on top. The HUD shows while paused, while a skip is being
     // collected, and for a few seconds after any button press.
@@ -1485,7 +1739,7 @@ static PlayResult playItem(JellyfinClient& client, const UfinConfig& cfg, const 
             ui::NowPlayingModel np;
         np.pressedButton = control.pressedForUi(); // the pressed look (touch, or a real button)
             np.title = title;
-            np.subtitle = movieSubtitle;
+            np.subtitle = syncSubtitle(control, movieSubtitle);
             np.positionSeconds = player.positionSeconds();
             np.durationSeconds = durationSeconds;
             np.paused = player.isPaused();
@@ -1502,11 +1756,16 @@ static PlayResult playItem(JellyfinClient& client, const UfinConfig& cfg, const 
                 char buf[64];
                 snprintf(buf, sizeof(buf), "Skipping %+d s ...", (int)control.pendingDelta);
                 np.subtitle = buf;
+            } else if (!control.notice.empty() && secondsSince(control.noticeAt) < 2.5) {
+                np.subtitle = control.notice; // "Chapter 3 / 12  Opening" after a chapter hop
             }
+            np.chapterControls = control.hasChapters();
             np.hints = {{"A", np.paused ? "Play" : "Pause"}, {"<", "-10 s"}, {">", "+30 s"}};
+            if (np.chapterControls) np.hints.push_back({"L R", "Chapters"});
             if (control.canSeekAndPause) { np.hints.push_back({"Up", "Queue"}); np.hints.push_back({"Y", "Settings"}); }
             np.hints.push_back({"+", "Normal view"});
             np.hints.push_back({"B", "Stop"});
+            syncHints(control, np.hints);
             if (g_qui.flyoutOpen) np.hints = QueueUi::flyoutHints();
             if (g_qui.browserOpen || np.settings.open) np.hints.clear();
             np.art = artFor(picked, ui::layout::NP_IMAGE_MAX, ui::layout::NP_IMAGE_MAX, nullptr);
@@ -1548,16 +1807,19 @@ static PlayResult playItem(JellyfinClient& client, const UfinConfig& cfg, const 
             hud.subtitleLabel = trackLabel(info.subtitleTracks, control.menuSubtitle, "Off");
         }
         if (!control.notice.empty() && secondsSince(control.noticeAt) < 2.5) hud.notice = control.notice;
+        else if (control.syncMode) hud.notice = syncStatusLine();
         if (control.trackMenu) {
             hud.hints = {{"< >", "Change"}, {"A", "Apply"}, {"B", "Close"}};
         } else if (isLive) {
             hud.hints = {{"B", "Stop"}, {"-", "GamePad screen"}};
         } else {
             hud.hints = {{"A", hud.paused ? "Play" : "Pause"}, {"<", "-10 s"}, {">", "+30 s"}};
+            if (control.hasChapters()) hud.hints.push_back({"L R", "Chapters"});
             if (control.hasTrackChoice()) hud.hints.push_back({"Y", "Audio & subtitles"});
             hud.hints.push_back({"+", "TV mode"});
             hud.hints.push_back({"-", "GamePad screen"});
             hud.hints.push_back({"B", "Stop"});
+            syncHints(control, hud.hints);
         }
         drawFrame([&] { ui::drawVideoHud(hud); }, drawVideo);
     };
@@ -1606,7 +1868,7 @@ static PlayResult playItem(JellyfinClient& client, const UfinConfig& cfg, const 
             ui::NowPlayingModel np;
         np.pressedButton = control.pressedForUi(); // the pressed look (touch, or a real button)
             np.title = title;
-            np.subtitle = picked.seriesName.empty() ? "Audio" : picked.seriesName;
+            np.subtitle = syncSubtitle(control, picked.seriesName.empty() ? std::string("Audio") : picked.seriesName);
             np.positionSeconds = player.positionSeconds();
             np.durationSeconds = durationSeconds;
             np.paused = player.isPaused();
@@ -1631,6 +1893,7 @@ static PlayResult playItem(JellyfinClient& client, const UfinConfig& cfg, const 
             np.hints.push_back({"-", "Visualizer"});
             if (control.hasLyrics()) np.hints.push_back({"+", "Lyrics"});
             np.hints.push_back({"B", "Stop"});
+            syncHints(control, np.hints);
             if (g_qui.flyoutOpen) np.hints = QueueUi::flyoutHints();
             if (g_qui.browserOpen) np.hints.clear();
             np.art = artFor(picked, ui::layout::NP_IMAGE_MAX, ui::layout::NP_IMAGE_MAX, nullptr);
@@ -1654,7 +1917,7 @@ static PlayResult playItem(JellyfinClient& client, const UfinConfig& cfg, const 
         ui::NowPlayingModel np;
         np.pressedButton = control.pressedForUi(); // the pressed look (touch, or a real button)
         np.title = title;
-        np.subtitle = picked.seriesName.empty() ? "Audio" : picked.seriesName;
+        np.subtitle = syncSubtitle(control, picked.seriesName.empty() ? std::string("Audio") : picked.seriesName);
         np.positionSeconds = player.positionSeconds();
         np.durationSeconds = durationSeconds;
         np.paused = player.isPaused();
@@ -1679,6 +1942,7 @@ static PlayResult playItem(JellyfinClient& client, const UfinConfig& cfg, const 
         np.hints.push_back({"-", "Visualizer"});
         if (control.hasLyrics()) np.hints.push_back({"+", "Lyrics"});
         np.hints.push_back({"B", "Stop"});
+        syncHints(control, np.hints);
         if (g_qui.flyoutOpen) np.hints = QueueUi::flyoutHints();
         if (g_qui.browserOpen) np.hints.clear();
         np.art = artFor(picked, ui::layout::NP_IMAGE_MAX, ui::layout::NP_IMAGE_MAX, nullptr);
@@ -1741,6 +2005,13 @@ static PlayResult playItem(JellyfinClient& client, const UfinConfig& cfg, const 
         control.volume = (float)player.volume();
         playOptions.initialVolume = control.volume;
         startAt = player.seekTarget();
+        if (control.syncMode) {
+            // A restart the group asked for is expected; one of our own (track / quality) is not news to it.
+            if (!control.syncFromEngine) g_sync.engine.localRestart();
+            control.syncFromEngine = false;
+            control.syncReady = false;
+            control.syncCmds.clear();
+        }
         if (control.tracksChanged) {
             // New audio / subtitle choice: same restart as a skip, with the
             // tracks in the request.
@@ -1769,6 +2040,9 @@ static PlayResult playItem(JellyfinClient& client, const UfinConfig& cfg, const 
         queue->endPosition = player.positionSeconds();
     }
     if (control.gamepadOff) VPADSetLcdMode(VPAD_CHAN_0, VPAD_LCD_ON);
+    if (control.syncMode) {
+        g_sync.end = control.syncSwitch ? SyncHub::End::Switch : (control.syncStopped ? SyncHub::End::GroupStopped : SyncHub::End::User);
+    }
     if (prefs && control.tracks) {
         prefs->set = true;
         prefs->audioLanguage = trackLanguage(info.audioTracks, control.audioIndex);
@@ -2050,7 +2324,7 @@ static void checkForUpdatesNow() {
     showCardUntilDismissed(card.title, card.lines, card.isError);
 }
 
-enum class Section { Home, LiveTv, Search, UpNext, Settings, Help };
+enum class Section { Home, LiveTv, Search, UpNext, SyncPlay, Settings, Help };
 enum class Mode { SignIn, QuickConnect, Browse, Profiles }; // Profiles = "Who's watching?"
 
 struct App {
@@ -2118,6 +2392,7 @@ struct App {
         if (!liveTvViewName.empty()) s.push_back(Section::LiveTv);
         s.push_back(Section::Search);
         s.push_back(Section::UpNext);
+        s.push_back(Section::SyncPlay);
         s.push_back(Section::Settings);
         s.push_back(Section::Help);
         return s;
@@ -2126,6 +2401,7 @@ struct App {
     Section currentSection() const {
         if (stack.back().kind == Frame::Kind::Search) return Section::Search;
         if (stack.back().kind == Frame::Kind::Settings) return Section::Settings;
+        if (stack.back().kind == Frame::Kind::SyncPlay) return Section::SyncPlay;
         for (const Frame& f : stack) if (f.kind == Frame::Kind::LiveTv) return Section::LiveTv;
         return Section::Home;
     }
@@ -2318,6 +2594,7 @@ struct App {
         const bool mirrored = (cfg.accessToken == p.accessToken); // config.json's single sign-in copy
         profiles::logOut(cfg.profiles, i);
         if (isCurrent) {
+            g_sync.stop(); // the group belongs to the sign-in that joined it
             client.signOut();
             loggedIn = false;
             profilesFromApp = false; // nothing to go back to
@@ -2335,6 +2612,7 @@ struct App {
         const bool wasCurrent = (!client.userId().empty() && cfg.profiles[(size_t)i].userId == client.userId());
         cfg.lastProfile = profiles::remove(cfg.profiles, i, cfg.lastProfile);
         if (wasCurrent) { // removing the profile you are signed in as signs it out of the server too
+            g_sync.stop(); // the group belongs to the sign-in that joined it
             client.signOut();
             loggedIn = false;
             profilesFromApp = false;
@@ -2691,7 +2969,7 @@ struct App {
         if (!cfg.jellyfinBackdrops || mode != Mode::Browse || !loggedIn || !errorMessage.empty() || stack.empty())
             return std::string();
         const Frame& f = stack.back();
-        if (f.kind == Frame::Kind::Settings) return std::string();
+        if (f.kind == Frame::Kind::Settings || f.kind == Frame::Kind::SyncPlay) return std::string();
         if (!sidebarFocused && f.selected >= 0 && f.selected < (int)f.items.size()) {
             const JellyfinItem& it = f.items[(size_t)f.selected];
             if (!it.backdropTag.empty())
@@ -2769,7 +3047,7 @@ struct App {
     // --- settings ---
 
     enum SettingsRow { SetMusic, SetMusicDefault, SetCrt, SetAccent, SetUnlockRainbow, SetLight, SetBackground, SetBackdrops, SetStyle, SetSnow, SetClock, SetLogging,
-                       SetQuality, SetH264Profile, SetAutoplay, SetGamepadScreen, SetDefaultTracks, SetStrictVideoGeometry, SetTestPicture, SetAccount,
+                       SetQuality, SetVideoScaling, SetH264Profile, SetAutoplay, SetGamepadScreen, SetDefaultTracks, SetStrictVideoGeometry, SetTestPicture, SetAccount,
                        SetAutoUpdates, SetCheckUpdates, SetAbout,
                        // Customization page: the custom palette editor and the artwork-reactive accent
                        SetCustomPalette, SetCustomColours, SetPreview, SetHue, SetSat, SetVal, SetRed, SetGreen, SetBlue, SetHex,
@@ -2811,7 +3089,7 @@ struct App {
                                          SetShapesReset});
             rows.insert(rows.end(), {SetBackground, SetBackdrops, SetSnow, SetCrt, SetClock});
         } else {
-            rows = {SetMusic, SetMusicDefault, SetAutoplay, SetDefaultTracks, SetGamepadScreen, SetStrictVideoGeometry, SetQuality, SetH264Profile,
+            rows = {SetMusic, SetMusicDefault, SetAutoplay, SetDefaultTracks, SetGamepadScreen, SetStrictVideoGeometry, SetQuality, SetVideoScaling, SetH264Profile,
                     SetLogging, SetTestPicture, SetAccount, SetAutoUpdates, SetCheckUpdates, SetAbout};
         }
         return rows;
@@ -3075,6 +3353,12 @@ struct App {
                 e.detail = idx >= 0 ? presets[idx].detail : "Set by hand in config.json -- A picks a preset instead";
                 break;
             }
+            case SetVideoScaling:
+                e.name = "Video scaling";
+                e.icon = ui::Icon::Video;
+                e.tag = videoscale::displayName(cfg.videoScaling);
+                e.detail = videoscale::description(cfg.videoScaling);
+                break;
             case SetH264Profile: {
                 const h264::Profile prof = h264::parse(cfg.videoProfile);
                 e.name = "H.264 profile";
@@ -3350,6 +3634,10 @@ struct App {
                 say(std::string("Video quality: ") + presets[idx].name);
                 break;
             }
+            case SetVideoScaling:
+                cfg.videoScaling = videoscale::step(cfg.videoScaling, 1); // applies to the next video that starts
+                say(std::string("Video scaling: ") + videoscale::displayName(cfg.videoScaling));
+                break;
             case SetH264Profile: {
                 const h264::Profile prof = h264::next(h264::parse(cfg.videoProfile)); // Main -> Baseline -> High -> Main
                 cfg.videoProfile = h264::wireName(prof);
@@ -3539,6 +3827,279 @@ struct App {
         f.title = "Settings";
         stack.push_back(f);
         sidebarFocused = false;
+    }
+
+    // --- SyncPlay ("watch together") ---
+    // The page lists the groups on the server (or, inside one, its controls). Playing in a group is the player
+    // loop's business (PlaybackControl::syncMode); this is the menu side: joining, picking what to watch for
+    // everyone, and starting the player when the group starts something.
+
+    struct SyncRow {
+        enum class Kind { Status, Rejoin, Info, Repeat, Shuffle, StopAll, Leave, Create, Group, Refresh, IgnoreWait, Drift };
+        Kind kind;
+        int index; // Group: which one in engine.groups()
+    };
+
+    static const int kSyncDriftChoices = 4; // off, 5, 10, 20 s
+
+    static int syncDriftValue(int choice) { static const int v[kSyncDriftChoices] = {0, 5, 10, 20}; return v[choice % kSyncDriftChoices]; }
+    int syncDriftChoice() const {
+        for (int i = 0; i < kSyncDriftChoices; i++) if (syncDriftValue(i) == cfg.syncplayDriftSeconds) return i;
+        return 0;
+    }
+
+    std::vector<SyncRow> syncRows() const {
+        using K = SyncRow::Kind;
+        const syncplay::Engine& e = g_sync.engine;
+        std::vector<SyncRow> r;
+        if (e.inGroup()) {
+            r.push_back({K::Status, 0});
+            if (e.wantsPlayback()) r.push_back({K::Rejoin, 0});
+            r.push_back({K::Info, 0});
+            r.push_back({K::Repeat, 0});
+            r.push_back({K::Shuffle, 0});
+            r.push_back({K::StopAll, 0});
+            r.push_back({K::Leave, 0});
+        } else {
+            r.push_back({K::Create, 0});
+            for (int i = 0; i < (int)e.groups().size(); i++) r.push_back({K::Group, i});
+            r.push_back({K::Refresh, 0});
+        }
+        r.push_back({K::IgnoreWait, 0});
+        r.push_back({K::Drift, 0});
+        return r;
+    }
+
+    static std::string joinNames(const std::vector<std::string>& names) {
+        std::string s;
+        for (size_t i = 0; i < names.size(); i++) s += (i ? ", " : "") + names[i];
+        return s;
+    }
+
+    ui::ListEntry syncEntry(const SyncRow& row) const {
+        using K = SyncRow::Kind;
+        const syncplay::Engine& e = g_sync.engine;
+        ui::ListEntry le;
+        le.icon = ui::Icon::SyncPlay;
+        switch (row.kind) {
+            case K::Status:
+                le.name = "Group: " + e.group().name;
+                le.tag = e.statusText();
+                le.detail = e.group().participants.empty() ? std::string("Just you so far") : "Watching: " + joinNames(e.group().participants);
+                break;
+            case K::Rejoin:
+                le.name = "Rejoin the video";
+                le.detail = "Go back to what the group is watching";
+                break;
+            case K::Info:
+                le.name = "Pick something to watch together";
+                le.detail = "Press A on a movie, episode or song in your library: you choose to play it for everyone, or queue it";
+                le.dimmed = true;
+                break;
+            case K::Repeat: {
+                const std::string& m = e.queue().repeat;
+                le.name = "Repeat";
+                le.tag = m == "RepeatAll" ? "All" : (m == "RepeatOne" ? "One" : "Off");
+                le.detail = "A: change it for the whole group";
+                break;
+            }
+            case K::Shuffle:
+                le.name = "Shuffle";
+                le.tag = onOff(e.queue().shuffle == "Shuffle");
+                le.detail = "A: change it for the whole group";
+                break;
+            case K::StopAll:
+                le.name = "Stop playback for everyone";
+                le.detail = "The group stays; nobody is watching anything";
+                break;
+            case K::Leave:
+                le.name = "Leave the group";
+                break;
+            case K::Create:
+                le.name = "Create a group";
+                le.detail = "Others join it from their Jellyfin apps or from here";
+                break;
+            case K::Group: {
+                const syncplay::GroupInfo& g = e.groups()[(size_t)row.index];
+                le.name = g.name;
+                le.tag = std::to_string(g.participants.size()) + (g.participants.size() == 1 ? " person" : " people");
+                le.detail = std::string(syncplay::stateName(g.state)) + (g.participants.empty() ? "" : "  -  " + joinNames(g.participants));
+                break;
+            }
+            case K::Refresh:
+                le.name = "Refresh the list";
+                le.icon = ui::Icon::Settings;
+                if (e.groupsLoading()) le.detail = "Loading...";
+                else if (!g_sync.net.connected()) le.detail = "Connecting to the server..." + (g_sync.net.lastError().empty() ? std::string() : "  " + g_sync.net.lastError());
+                else le.detail = e.groups().empty() && e.groupsLoaded() ? "No groups yet" : "Connected";
+                break;
+            case K::IgnoreWait:
+                le.name = "Never make the group wait for me";
+                le.icon = ui::Icon::Settings;
+                le.tag = onOff(cfg.syncplayIgnoreWait);
+                le.detail = "On: the others start without waiting for this console to buffer";
+                break;
+            case K::Drift:
+                le.name = "Correct drift";
+                le.icon = ui::Icon::Settings;
+                le.tag = cfg.syncplayDriftSeconds == 0 ? std::string("Off") : std::to_string(cfg.syncplayDriftSeconds) + " s";
+                le.detail = "Restarts the stream when this far from the group (a restart takes a few seconds)";
+                break;
+        }
+        return le;
+    }
+
+    void openSyncPlay() {
+        if (stack.back().kind == Frame::Kind::SyncPlay) return;
+        g_sync.start(client, cfg);
+        g_sync.engine.refreshGroups();
+        g_sync.pump();
+        stack.resize(1);
+        Frame f;
+        f.kind = Frame::Kind::SyncPlay;
+        f.title = "SyncPlay";
+        stack.push_back(f);
+        sidebarFocused = false;
+    }
+
+    void activateSync(const SyncRow& row) {
+        using K = SyncRow::Kind;
+        syncplay::Engine& e = g_sync.engine;
+        switch (row.kind) {
+            case K::Create: {
+                std::string name, err;
+                if (!ui::promptKeyboard(u"Name of the group", cfg.username + "'s group", false, false, name, err)) {
+                    if (!err.empty()) say("Keyboard: " + err);
+                    break;
+                }
+                e.createGroup(name);
+                break;
+            }
+            case K::Group: e.joinGroup(e.groups()[(size_t)row.index].id); break;
+            case K::Refresh: e.refreshGroups(); break;
+            case K::Rejoin: e.rejoinCurrent(SyncHub::nowMs()); break;
+            case K::Repeat: {
+                const std::string& m = e.queue().repeat;
+                e.requestRepeat(m == "RepeatNone" ? "RepeatAll" : (m == "RepeatAll" ? "RepeatOne" : "RepeatNone"));
+                break;
+            }
+            case K::Shuffle: e.requestShuffle(e.queue().shuffle != "Shuffle"); break;
+            case K::StopAll: e.requestStop(); break;
+            case K::Leave: e.leaveGroup(); break;
+            case K::IgnoreWait:
+                cfg.syncplayIgnoreWait = !cfg.syncplayIgnoreWait;
+                g_sync.applyConfig(cfg);
+                saveConfig();
+                break;
+            case K::Drift:
+                cfg.syncplayDriftSeconds = syncDriftValue(syncDriftChoice() + 1);
+                g_sync.applyConfig(cfg);
+                saveConfig();
+                break;
+            case K::Status: case K::Info: break;
+        }
+        g_sync.pump(); // sends what that asked for right away
+    }
+
+    // A library item picked while in a group: play it for everyone, or add it to the group's queue.
+    // Returns true when the group took it (so the item is not also played locally).
+    bool syncPick(const JellyfinItem& picked) {
+        syncplay::Engine& e = g_sync.engine;
+        if (!g_sync.started || !e.inGroup()) return false;
+        const bool song = picked.type == "Audio";
+        if (!song && !isPlayableItem(picked)) return false;
+        if (picked.type == "TvChannel") return false; // live TV cannot be kept in step
+        const int c = choose("SyncPlay: " + itemDisplayName(picked), "Group: " + e.group().name,
+                             {"Play now for everyone", "Play next for the group", "Add to the group's queue"}, &picked);
+        if (c < 0) return true; // backed out: nothing is played
+        if (c == 0) {
+            std::vector<std::string> ids;
+            const Frame& f = stack.back();
+            // Songs and episodes: the rest of the list follows, like a local queue would.
+            for (int i = f.selected; i < (int)f.items.size() && ids.size() < 100; i++) {
+                if (i == f.selected || f.items[(size_t)i].type == picked.type) ids.push_back(f.items[(size_t)i].id);
+            }
+            if (ids.empty() || ids[0] != picked.id) ids.insert(ids.begin(), picked.id);
+            if (picked.type != "Audio" && picked.type != "Episode") ids.resize(1);
+            e.startQueue(ids, 0, 0.0, SyncHub::nowMs());
+            say("Starting for the group...");
+        } else {
+            e.queueItems({picked.id}, c == 1);
+            say(c == 1 ? "Playing next for the group" : "Added to the group's queue");
+        }
+        g_sync.pump();
+        return true;
+    }
+
+    // Every frame in the menus: the socket's news goes to the engine, and when the group starts something, play it.
+    void serviceSync() {
+        if (!g_sync.started || mode != Mode::Browse || !loggedIn || !errorMessage.empty()) return;
+        syncplay::Engine& e = g_sync.engine;
+        g_sync.pump();
+        e.tick(syncplay::PlayerView(), SyncHub::nowMs());
+        for (const std::string& n : e.takeNotices()) say(n);
+        syncplay::PlayerAction a;
+        while (e.nextAction(a, true)) {
+            if (a.kind == syncplay::PlayerAction::Kind::Load) { g_sync.pendingLoad = a; g_sync.hasPendingLoad = true; }
+        }
+        if (g_sync.hasPendingLoad) runSyncPlayback();
+    }
+
+    // Plays what the group is on, item after item, until the group stops, the user leaves the video, or it fails.
+    void runSyncPlayback() {
+        syncplay::Engine& e = g_sync.engine;
+        while (WHBProcIsRunning() && g_sync.hasPendingLoad) {
+            const syncplay::PlayerAction act = g_sync.pendingLoad;
+            g_sync.hasPendingLoad = false;
+            JellyfinItem item;
+            showBusy("SyncPlay", {"Loading what the group is watching"});
+            if (!client.getItem(act.itemId, item)) {
+                say("Could not open the group's item: " + client.lastError());
+                e.playerLeft();
+                break;
+            }
+            if (item.type == "TvChannel") { say("Live TV cannot be watched together"); e.playerLeft(); break; }
+            stopMusic();
+            g_sessionQuality = -1;
+            g_sessionScale = -1;
+            g_sync.end = SyncHub::End::User;
+            std::string error;
+            const PlayResult r = playItem(client, cfg, item, error, nullptr, act.seconds, nullptr, true);
+            g_qui.closeAll();
+            homeStale = true;
+            if (g_sync.end == SyncHub::End::Switch) continue;           // the group moved on: pendingLoad is the next one
+            if (g_sync.end == SyncHub::End::GroupStopped) { e.playerLeft(); say("The group stopped playback"); break; }
+            if (r == PlayResult::Error) { e.playerLeft(); errorMessage = error; break; }
+            if (r == PlayResult::Completed) {
+                e.playerEnded(); // the group's next item (if any) arrives as a Load
+                const double until = SyncHub::nowMs() + 5000.0;
+                while (WHBProcIsRunning() && !g_sync.hasPendingLoad && SyncHub::nowMs() < until) {
+                    showBusy("SyncPlay", {"Waiting for the group"});
+                    g_sync.pump();
+                    e.tick(syncplay::PlayerView(), SyncHub::nowMs());
+                    syncplay::PlayerAction a;
+                    bool stopped = false;
+                    while (e.nextAction(a, true)) {
+                        if (a.kind == syncplay::PlayerAction::Kind::Load) { g_sync.pendingLoad = a; g_sync.hasPendingLoad = true; }
+                        else if (a.kind == syncplay::PlayerAction::Kind::Stop) stopped = true;
+                    }
+                    if (stopped || (input::read().trigger & VPAD_BUTTON_B)) break;
+                    nettime::sleepMs(30);
+                }
+                if (g_sync.hasPendingLoad) continue;
+                e.playerLeft();
+                break;
+            }
+            // B: left the video while the group goes on.
+            e.playerLeft();
+            const int c = choose("SyncPlay", "You left the video. The group may still be watching.",
+                                 {"Back to the menu (stay in the group)", "Leave the group", "Stop playback for everyone"});
+            if (c == 1) e.leaveGroup();
+            else if (c == 2) e.requestStop();
+            g_sync.pump();
+            break;
+        }
+        g_sync.hasPendingLoad = false;
     }
 
     bool canShuffle() const {
@@ -3971,7 +4532,7 @@ struct App {
             if (c == 0) startAt = picked.positionTicks / 10000000.0;
         }
         stopMusic();
-        if (!fromQueue) { queuePrefs = TrackPrefs(); g_sessionQuality = -1; } // a new play starts from the defaults again
+        if (!fromQueue) { queuePrefs = TrackPrefs(); g_sessionQuality = -1; g_sessionScale = -1; } // a new play starts from the defaults again
         JellyfinItem current = picked;
         bool finished = false;
         while (WHBProcIsRunning()) {
@@ -4034,6 +4595,7 @@ struct App {
     void finishPlayback(bool finished) {
         if (finished && errorMessage.empty()) runUpNext();
         g_sessionQuality = -1;
+        g_sessionScale = -1;
         g_qui.closeAll();
         refreshAfterPlayback();
     }
@@ -4048,6 +4610,8 @@ struct App {
             showBusy("Opening", {picked.name});
             if (loadFrame(client, next)) stack.push_back(next);
             else errorMessage = client.lastError();
+        } else if ((picked.type == "Audio" || isPlayableItem(picked)) && syncPick(picked)) {
+            // (in a SyncPlay group: handed to the group, which starts it for everyone)
         } else if (picked.type == "Audio") {
             if (stack.back().moreToLoad()) loadAllOf(stack.back()); // the queue is the whole list, not just the first page
             stopMusic();
@@ -4156,6 +4720,7 @@ struct App {
             case Section::LiveTv:   goLiveTv(); break;
             case Section::Search:   search(); break;
             case Section::UpNext:   playUpNextFromMenu(); break;
+            case Section::SyncPlay: openSyncPlay(); break;
             case Section::Settings: openSettings(); break;
             case Section::Help:     openHelp(); break;
         }
@@ -4244,16 +4809,19 @@ struct App {
         if (chromeDepth != stack.size()) { chromeDepth = stack.size(); sortOpen = false; fabFocus = -1; }
         Frame& f = stack.back();
         const bool settings = (f.kind == Frame::Kind::Settings);
+        const bool syncPage = (f.kind == Frame::Kind::SyncPlay);
+        const bool special = settings || syncPage; // pages the app builds itself: no library list behind them
         flushPalette(!settings); // palette edits are saved a moment after the last one, at once on leaving Settings
         const std::vector<SettingsRow> setRows = settingsRows();
-        const int count = settings ? (int)setRows.size() : (int)f.items.size();
+        const std::vector<SyncRow> syncRowList = syncPage ? syncRows() : std::vector<SyncRow>();
+        const int count = settings ? (int)setRows.size() : (syncPage ? (int)syncRowList.size() : (int)f.items.size());
         if (f.selected >= count) f.selected = count > 0 ? count - 1 : 0;
         const std::vector<Section> secs = sections();
         if ((pressed & VPAD_BUTTON_A) && fabFocus < 0 && !sortOpen) ui::pulse(); // M3E: bounce the rows next to the activated one
 
         // The sort flyout, when open, owns the input.
-        if (sortOpen && !settings) { sortMenuInput(f, pressed, tapped, tapX, tapY); return; }
-        if (!settings) loadAhead(f);
+        if (sortOpen && !special) { sortMenuInput(f, pressed, tapped, tapX, tapY); return; }
+        if (!special) loadAhead(f);
 
         // A music library's views: L / R, or the tabs under the title.
         if (f.tab >= 0 && !sidebarFocused) {
@@ -4289,7 +4857,7 @@ struct App {
             usageTaps.reset(); // a tap anywhere else breaks the run
 
             ui::ListWindow w = ui::computeListWindow(count, f.selected, ui::layout::visibleRows());
-            if (!settings && !sidebarFocused) {
+            if (!special && !sidebarFocused) {
                 // Floating buttons, and the "+" on a song row.
                 const ui::BrowserModel bm = browserModelForHits(f);
                 const int fb = ui::hitTestFab(bm, tapX, tapY);
@@ -4311,7 +4879,9 @@ struct App {
             if (hit.kind == ui::Hit::Kind::Row) {
                 sidebarFocused = false;
                 f.selected = hit.index;
-                if (settings) {
+                if (syncPage) {
+                    activateSync(syncRowList[(size_t)hit.index]);
+                } else if (settings) {
                     const SettingsRow row = setRows[(size_t)hit.index];
                     const ui::Rect rr = ui::layout::listRow(hit.index - w.start);
                     const ui::ListEntry entry = settingsEntry(row);
@@ -4335,13 +4905,14 @@ struct App {
         }
 
         if (pressed & VPAD_BUTTON_X) { search(); return; }
-        if ((pressed & VPAD_BUTTON_ZR) && !settings) {
+        if ((pressed & VPAD_BUTTON_ZR) && syncPage) { g_sync.engine.refreshGroups(); g_sync.pump(); return; }
+        if ((pressed & VPAD_BUTTON_ZR) && !special) {
             showBusy("Refreshing");
             if (!loadFrame(client, f)) errorMessage = client.lastError();
             if (stack.size() == 1) findLiveTv();
             return;
         }
-        if (!sidebarFocused && !settings && count > 0 && (pressed & VPAD_STICK_R_EMULATION_UP)) {
+        if (!sidebarFocused && !special && count > 0 && (pressed & VPAD_STICK_R_EMULATION_UP)) {
             // Right stick up (1 + 2 on a Wii Remote): a song -> add to a playlist or to Up Next; a movie, episode,
             // album, artist, playlist, season or show -> add to Up Next.
             const JellyfinItem& cur = f.items[(size_t)f.selected];
@@ -4349,7 +4920,7 @@ struct App {
             else if (canQueue(cur)) addToUpNext(f, cur);
             return;
         }
-        if (!sidebarFocused && !settings && count > 0) {
+        if (!sidebarFocused && !special && count > 0) {
             if (pressed & VPAD_BUTTON_Y) { toggleFavorite(f.items[(size_t)f.selected]); return; }
             if (pressed & VPAD_BUTTON_ZL) { toggleWatched(f.items[(size_t)f.selected]); return; }
         }
@@ -4364,7 +4935,7 @@ struct App {
         }
 
         // Floating buttons (Sort, New playlist): Right from the list reaches them, Left / B / Up / Down leave.
-        if (!settings) {
+        if (!special) {
             const size_t nf = fabsFor(f).size();
             if (nf > 0 && fabFocus >= 0) {
                 if (pressed & BTN_RIGHT) fabFocus = std::min((int)nf - 1, fabFocus + 1);
@@ -4431,10 +5002,12 @@ struct App {
             Section cur = currentSection();
             for (size_t i = 0; i < secs.size(); i++) if (secs[i] == cur) sidebarCursor = (int)i;
         }
-        else if ((pressed & VPAD_BUTTON_PLUS) && count > 0 && !settings) shuffle();
-        else if ((pressed & VPAD_BUTTON_MINUS) && count > 0 && !settings) chooseMenuMusic(f.items[(size_t)f.selected]);
+        else if ((pressed & VPAD_BUTTON_PLUS) && count > 0 && !special) shuffle();
+        else if ((pressed & VPAD_BUTTON_MINUS) && count > 0 && !special) chooseMenuMusic(f.items[(size_t)f.selected]);
         else if ((pressed & VPAD_BUTTON_A) && count > 0) {
-            if (settings) {
+            if (syncPage) {
+                activateSync(syncRowList[(size_t)f.selected]);
+            } else if (settings) {
                 activateSetting(setRows[(size_t)f.selected]);
             } else {
                 const JellyfinItem picked = f.items[(size_t)f.selected]; // open() may reallocate the stack
@@ -4507,6 +5080,7 @@ struct App {
     void drawBrowserScreen() const {
         const Frame& f = stack.back();
         const bool settings = (f.kind == Frame::Kind::Settings);
+        const bool syncPage = (f.kind == Frame::Kind::SyncPlay);
         ui::BrowserModel m;
         const std::vector<Section> secs = sections();
         const Section cur = currentSection();
@@ -4518,6 +5092,7 @@ struct App {
                 case Section::UpNext:
                     m.sidebar.push_back({g_upNext.empty() ? std::string("Up Next") : "Up Next (" + std::to_string(g_upNext.size()) + ")", ui::Icon::Music});
                     break;
+                case Section::SyncPlay: m.sidebar.push_back({"SyncPlay", ui::Icon::SyncPlay}); break;
                 case Section::Settings: m.sidebar.push_back({"Settings", ui::Icon::Settings}); break;
                 case Section::Help:     m.sidebar.push_back({"Help", ui::Icon::Help}); break;
             }
@@ -4536,7 +5111,7 @@ struct App {
         }
 
         m.title = f.title;
-        if (stack.size() > 1 && !settings) {
+        if (stack.size() > 1 && !settings && !syncPage) {
             for (size_t i = 0; i < stack.size(); i++) {
                 if (i) m.path += "  >  ";
                 m.path += stack[i].title;
@@ -4544,7 +5119,10 @@ struct App {
         }
         m.selected = f.selected;
 
-        if (settings) {
+        if (syncPage) {
+            for (const SyncRow& row : syncRows()) m.items.push_back(syncEntry(row));
+            m.hints = {{"A", "Select"}, {"ZR", "Refresh"}, {"B", "Back"}};
+        } else if (settings) {
             for (SettingsRow row : settingsRows()) m.items.push_back(settingsEntry(row));
             m.tabs = {settingsPageName(0), settingsPageName(1)};
             m.tabSelected = setPage;
@@ -4777,6 +5355,7 @@ int main(int argc, char** argv) {
             app->handleInput(pressed, tapped, tapX, tapY);
         }
         app->pollQuickConnect();
+        if (!updatePromptOpen) app->serviceSync();
 
         // Start once, a couple of seconds after launch, wherever the user is (the sign-in screen included);
         // turning the setting on later starts it too.
@@ -4838,6 +5417,7 @@ int main(int argc, char** argv) {
     }
     VPADSetLcdMode(VPAD_CHAN_0, VPAD_LCD_ON); // never leave the GamePad dark
     if (!app->cfg.host.empty()) app->saveConfig(); // the use-time total, so short sessions count too
+    g_sync.stop();   // closes the SyncPlay socket before the network goes away
     delete app;      // stops the menu music
     ui::setScreenBackdrop(0, 0, 0, 0, 0); // the textures are about to go
     delete g_backdrops; // before graphics: releases its textures

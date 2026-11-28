@@ -6,15 +6,15 @@ WIP jellyfin client for the Nintendo Wii U
 
 A native Jellyfin client for the Nintendo Wii U, because why not XD.
 
-**Beta v1.2.1.** Expect bugs, crashes, and probably the occasional Wii U death beep. (will be released in the following days)
+**Latest release: v1.3.** Ufin is now out of beta!
 
-> ⚠️ **Beta notice:** Music and video playback have been confirmed working on real Wii U hardware, Live TV has also been tested and confirmed working.
+>Music, video playback and Live TV have been confirmed working on real Wii U hardware.
 >
-> Ufin offers additional H.264 profiles, low-bandwidth 480p presets, and experimental 1080p30 streaming. The recommended playback path remains 720p30 H.264 Baseline or main + AAC, transcoded by the Jellyfin server.
+>Ufin supports multiple H.264 profiles, low-bandwidth 480p presets, and experimental 1080p30 streaming. The recommended playback path remains 720p30 H.264 Baseline or Main + AAC, transcoded by the Jellyfin server.
 >
-> Playback may stutter on poor or congested Wi-Fi. Ethernet is recommended for 1080p30 playback, which may buffer heavily over Wi-Fi.
+>Ethernet is recommended for experimental 1080p30 playback, which may buffer heavily over Wi-Fi. Playback performance can vary depending on network conditions.
 >
-> Bug reports and testing feedback are welcome, particularly from users with different network setups. Ufin will leave beta once testing provides sufficient confidence that no experience-breaking bugs remain.
+>Bug reports and testing feedback are still welcome, particularly from users with different network setups. Although Ufin is out of beta, there may still be bugs, and feedback helps improve compatibility and stability.
 ## Current status
 
 ### Tested and working on real hardware
@@ -59,10 +59,30 @@ A native Jellyfin client for the Nintendo Wii U, because why not XD.
 * ✅ New default BGM, made by me (its not great)
 * ✅ total usage time + easter egg
 * ✅ Automatic Update checker: checks github and lets you know if there is a new release to download manually
+* ✅ Material 3 Expressive theme with animated icons and buttons
+* ✅ Physical controller button animations, including nearby-button bounce effects
+* ✅ Custom accent colours and Material 3 Expressive shape customization
+* ✅ Automatic accent colour extraction from song and movie cover art in material 3 expressive
+* ✅ HTTPS connections, including self-signed certificate support
+* ✅ Plain and synchronised lyrics displayed on the GamePad and TV
+* ✅ Paginated music library with All Songs, Artists, Albums and Playlists tabs
+* ✅ Music library sorting
+* ✅ Playlist management: create playlists, add songs and remove songs
+* ✅ Up Next queue accessible from Now Playing for music, movies and TV
+* ✅ Queue management: play now, remove entries, reorder and clear
+* ✅ Add to Queue popup for browsing the music library during playback
+* ✅ Touch-based seeking using the movie progress bar, with a time bubble while holding
+* ✅ Change video quality and resolution during playback
+* ✅ Change audio and subtitle tracks from the movie remote
+* ✅ Access the Up Next queue on the GamePad during movie playback
+* ✅ Additional music visualizer styles: Classic, 3D Terrain, Radial and Wave
+* ❌ Sync Play
+* ❌ Wii U system inspired UI theme
 
 ### Implemented, but not yet fully tested on real hardware
 
 * 🧪 Quick Connect sign-in
+* 🧪 SyncPlay (watch together): the **SyncPlay** sidebar page lists Jellyfin SyncPlay groups; create one, join one, and play movies, episodes and music in step with the other members (web, phones, other Ufin consoles). Written against Jellyfin's SyncPlay API from memory and tested only against a simulated server; it has not been run on a real Wii U or against a real Jellyfin yet.
 
 Ufin currently relies on Jellyfin server-side transcoding for its known-good video path. The recommended format is 720p30 H.264 Baseline + AAC.
 
@@ -90,7 +110,11 @@ Ufin currently relies on Jellyfin server-side transcoding for its known-good vid
    `docs/1080p-experimental.md`; 1080p defaults to 6 Mbps) -- the defaults
    apply when `video_bitrate` is not set. All of these can also be picked in
    Settings > Video quality (Low/Safe 480p, Low/Safe/Medium/High 720p,
-   Safe/Medium/High 1080p EXPERIMENTAL). With Liquid Glass on, panels and buttons bend the real picture behind them
+   Safe/Medium/High 1080p EXPERIMENTAL). `video_scaling` (`fit`, the default, keeps the
+   picture's shape with black bars where needed; `stretch` fills the whole screen and distorts it -- for a TV
+   with its own 4:3 / 16:9 switch; `force_16_9` / `force_4_3` show the picture at that shape whatever the file
+   says, as large as fits). The same choice is the Aspect row in the movie remote's gear flyout, live is also in Settings > Video scaling; a config without it behaves as `fit`.
+   With Liquid Glass on, panels and buttons bend the real picture behind them
    like glass (a copy of the frame is taken just before the glass is drawn).
    Set `"glass_refraction": false` to use the soft blurred glass instead. If a
    console ever misbehaves, `"glass_refraction_stage"` (`1`-`7`, default `6`)
@@ -177,6 +201,17 @@ playback). Turn it on or off in **Settings**.
   skips it; library songs still work.
 * Existing `config.json` files that already say `"menu_music": false` stay off.
 
+## SyncPlay (watch together)
+
+The **SyncPlay** entry in the sidebar (three people) works with Jellyfin's own SyncPlay, so a Wii U can join a group made in the web UI or on a phone, and the other way round.
+
+* **Create a group** or pick one from the list, then press A on any movie, episode or song: *Play now for everyone*, *Play next*, or *Add to the group's queue*. Songs and episodes bring the rest of the list along.
+* In the player pause, play and seeking go to the group (everyone obeys the same command), **ZL / ZR** step to the previous / next item for the whole group, and **B** asks whether to stay in the group, leave it or stop playback for everyone.
+* Inside a group the page also has Repeat, Shuffle, *Stop playback for everyone*, *Rejoin the video* and *Leave the group*.
+* Settings on the page: *Never make the group wait for me* (SyncPlay's ignore-wait) and *Correct drift* (off / 5 / 10 / 20 s; restarts the stream when this console is that far from the group).
+* Limits: the player cannot change speed and a seek restarts the transcode, so sync is coarse (about a second or two plus a restart of a few seconds when someone seeks) and the group waits for slow consoles while they buffer. Live TV cannot be watched together.
+* The network side is a worker thread with a WebSocket to `/socket` plus REST calls to `/SyncPlay/*`; the rules live in `src/syncplay.cpp` (host-tested), the framing in `src/websocket.h`, the transport in `src/syncplay_net.cpp`.
+
 ## Help
 
 The sidebar's **Help** entry opens a window over the dimmed browser (frosted glass in Liquid Glass
@@ -226,6 +261,11 @@ your account (switch profile). There may also be something hidden in *About*...
 During playback: **A** pause / resume, **Left** back 10 s, **Right** forward 30 s
 (presses add up: Right three times = +90 s), **Y** (Wii Remote: 2) audio &
 subtitles, **-** GamePad screen on/off, **B** stop. Live TV has B and -.
+**L / R** (or ZL / ZR; Nunchuk C / Z) jump to the previous / next chapter when the video has chapters
+(Jellyfin's chapter markers; nothing happens otherwise). R goes to the start of the next chapter; L
+restarts the current chapter, or goes to the one before if you are less than 3 s into it. Presses add up
+like skips: R three times lands three chapters on with one restart. In TV mode the same two actions are
+the small buttons either side of the transport row.
 Changing a track restarts the stream at the same point, like a skip.
 Skipping restarts the server's transcode at the new position, so it takes a
 moment, like starting playback.

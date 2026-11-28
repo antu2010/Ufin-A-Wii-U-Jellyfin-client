@@ -121,10 +121,20 @@ inline std::vector<Row> rowsFor(Controller c) {
     add("A", "Change the selected setting (\"Restore default menu music\" goes back to the built-in music)", A);
     add("B", "Back", B);
 
+    head("SyncPlay (sidebar: watch together)");
+    add("A", "Create or join a group; inside one: Repeat, Shuffle, Stop for everyone, Leave", A);
+    if (!remote) add("ZR", "Refresh the group list", ZR);
+    add("A on a movie, episode or song", "While in a group: play it for everyone, play it next, or add it to the queue", A);
+    if (remote) add("Nunchuk C / Z in the player", "Previous / next item for the whole group (a video with chapters hops chapters instead); pause, play and seeking are the group's too", NUN_C | NUN_Z);
+    else add("ZL / ZR in the player", "Previous / next item for the whole group (pause, play and seeking are the group's too)", ZL | ZR);
+    add("B in the player", "Leave the video: stay in the group, leave it, or stop it for everyone", B);
+
     head("Video playback");
     add("A", "Pause / resume", A);
     add("Left", "Back 10 s (presses add up)", DPAD);
     add("Right", "Forward 30 s (presses add up)", DPAD);
+    if (remote) add("Nunchuk C / Z", "Previous / next chapter (if the video has chapters)", NUN_C | NUN_Z);
+    else add("L / R", "Previous / next chapter (if the video has chapters; L restarts a chapter after 3 s)", L | R);
     if (remote) add("2", "Audio and subtitles", TWO);
     else add("Y", "Audio and subtitles", Y);
     add("+", "TV mode: the GamePad becomes a remote", PLUS);

@@ -427,6 +427,21 @@ int main() {
         CHECK_EQ(bg.backgroundEffect, 0);
     }
     CHECK(!tok.alwaysDefaultTracks); // the first-play audio & subtitle prompt is on by default
+    CHECK(tok.videoScaling == videoscale::Mode::Fit); // an older config.json (no video_scaling) keeps the old look
+    // Video scaling: both values load; anything else is Fit rather than an error.
+    {
+        const char* cases[][2] = {{"\"stretch\"", "s"}, {"\"fit\"", "f"}, {"\"zoom\"", "f"}, {"7", "f"}, {"null", "f"}, {"true", "f"},
+                                  {"\"force_16_9\"", "w"}, {"\"force_4_3\"", "t"}};
+        for (auto& cs : cases) {
+            UfinConfig v;
+            std::string pv = writeTemp("scaling", std::string("{\"host\":\"h\",\"port\":1,\"username\":\"u\",\"password\":\"p\",\"video_scaling\":") + cs[0] + "}");
+            CHECK(loadConfigFromFile(pv.c_str(), v, err));
+            const videoscale::Mode want = cs[1][0] == 's' ? videoscale::Mode::Stretch
+                                        : cs[1][0] == 'w' ? videoscale::Mode::Force16x9
+                                        : cs[1][0] == 't' ? videoscale::Mode::Force4x3 : videoscale::Mode::Fit;
+            CHECK(v.videoScaling == want);
+        }
+    }
     UfinConfig noHost = tok;
     noHost.host.clear();
     CHECK(!hasLogin(noHost));
@@ -459,6 +474,7 @@ int main() {
         c.autoplayNext = false;
         c.gamepadOffInVideo = true;
         c.alwaysDefaultTracks = true;
+        c.videoScaling = videoscale::Mode::Force4x3;
         c.checkForUpdates = false;
         c.skippedUpdateVersion = "1.3.1";
         c.customPalette = true;
@@ -490,6 +506,7 @@ int main() {
         CHECK(!back.autoplayNext);
         CHECK(back.gamepadOffInVideo);
         CHECK(back.alwaysDefaultTracks);
+        CHECK(back.videoScaling == videoscale::Mode::Force4x3);
         CHECK(back.customPalette);
         CHECK_EQ(back.customColor[0], 0x123456u); CHECK_EQ(back.customColor[1], 0xABCDEFu); CHECK_EQ(back.customColor[2], 0x000001u);
         CHECK_EQ(back.customArrange, 4);
@@ -533,6 +550,28 @@ int main() {
     std::string empty = writeTemp("empty", "");
     CHECK(!loadConfigFromFile(empty.c_str(), cfg, err));
     CHECK_STR(err, "config.json is empty");
+
+    // SyncPlay settings: defaults, a round trip, and an out-of-range drift is clamped.
+    {
+        UfinConfig d;
+        std::string dp = writeTemp("syncdef", "{\"host\":\"h\",\"port\":1,\"username\":\"u\",\"password\":\"p\"}");
+        CHECK(loadConfigFromFile(dp.c_str(), d, err));
+        CHECK(!d.syncplayIgnoreWait);
+        CHECK_EQ(d.syncplayDriftSeconds, 0);
+        d.syncplayIgnoreWait = true;
+        d.syncplayDriftSeconds = 10;
+        std::string rp = writeTemp("syncrt", "{}");
+        std::string serr;
+        CHECK(saveConfigToFile(rp.c_str(), d, serr));
+        UfinConfig back;
+        CHECK(loadConfigFromFile(rp.c_str(), back, err));
+        CHECK(back.syncplayIgnoreWait);
+        CHECK_EQ(back.syncplayDriftSeconds, 10);
+        UfinConfig wild;
+        std::string wp = writeTemp("syncwild", "{\"host\":\"h\",\"port\":1,\"username\":\"u\",\"password\":\"p\",\"syncplay_drift\":9999}");
+        CHECK(loadConfigFromFile(wp.c_str(), wild, err));
+        CHECK_EQ(wild.syncplayDriftSeconds, 60);
+    }
 
     return check::finish("test_config");
 }

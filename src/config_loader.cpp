@@ -199,8 +199,15 @@ bool loadConfigFromFile(const char* path, UfinConfig& outConfig, std::string& ou
     outConfig.rainbowUnlocked = boolean("rainbow_unlocked", false);
     outConfig.autoplayNext = boolean("autoplay_next", true);
     outConfig.gamepadOffInVideo = boolean("gamepad_off_in_video", false);
+    outConfig.syncplayIgnoreWait = boolean("syncplay_ignore_wait", false);
+    {
+        cJSON* d = cJSON_GetObjectItem(json, "syncplay_drift");
+        const int v = cJSON_IsNumber(d) ? d->valueint : 0;
+        outConfig.syncplayDriftSeconds = v < 0 ? 0 : (v > 60 ? 60 : v);
+    }
     outConfig.alwaysDefaultTracks = boolean("always_default_tracks", false);
     outConfig.allowUnalignedVideoGeometry = boolean("allow_unaligned_video_geometry", true);
+    outConfig.videoScaling = videoscale::parse(str("video_scaling").c_str());
     outConfig.checkForUpdates = boolean("check_for_updates", true);
     outConfig.skippedUpdateVersion = str("skipped_update_version");
 
@@ -359,8 +366,11 @@ bool saveConfigToFile(const char* path, const UfinConfig& config, std::string& o
     setBool("rainbow_unlocked", config.rainbowUnlocked);
     setBool("autoplay_next", config.autoplayNext);
     setBool("gamepad_off_in_video", config.gamepadOffInVideo);
+    setBool("syncplay_ignore_wait", config.syncplayIgnoreWait);
+    setNum("syncplay_drift", config.syncplayDriftSeconds);
     setBool("always_default_tracks", config.alwaysDefaultTracks);
     setBool("allow_unaligned_video_geometry", config.allowUnalignedVideoGeometry);
+    setStr("video_scaling", videoscale::wireName(config.videoScaling));
     setBool("check_for_updates", config.checkForUpdates);
     setStr("skipped_update_version", config.skippedUpdateVersion);
 

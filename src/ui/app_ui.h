@@ -29,7 +29,7 @@ using Texture = uint64_t;
 enum class Icon {
     None, Home, LiveTv, Search, Library, Folder, Movie, Series, Episode,
     Music, Album, Channel, Video, Collection, Settings, User, Info, Palette, Snow, Clock, Sparkle,
-    Heart, Resume, Gamepad, Remote, Help
+    Heart, Resume, Gamepad, Remote, Help, SyncPlay
 };
 
 struct Hint {
@@ -197,9 +197,10 @@ struct VideoSettingsModel {
     bool open = false;
     std::vector<std::string> qualities; // the presets, in order
     int quality = -1;               // the one in use (-1 = custom)
-    int cursor = 0;                 // controller cursor: 0.. quality rows, then audio, then subtitles
+    int cursor = 0;                 // controller cursor: 0.. quality rows, then audio, subtitles, aspect
     std::string audioLabel, subtitleLabel;
     bool hasAudio = false, hasSubtitles = false;
+    std::string aspectLabel = "Fit"; // "Fit" / "Stretch" / "Force 16:9" / "Force 4:3": the row below subtitles (changes the picture at once)
     std::string toast;
 };
 
@@ -218,6 +219,9 @@ struct NowPlayingModel {
     // Music queue controls: the Shuffle and Repeat buttons beside the transport row. Each says plainly whether
     // it is on (lit in the accent colour, with its state written under it); Repeat has three states.
     bool queueControls = false;    // draw them (a music queue; not the movie remote)
+    // Movie remote only, mutually exclusive with queueControls: previous / next chapter buttons in the same two
+    // slots (NpButton::ChapterPrev / ChapterNext). Set when the video has at least two chapters.
+    bool chapterControls = false;
     bool shuffleOn = false;
     int repeatMode = 0;            // 0 = off, 1 = repeat all, 2 = repeat one (the button shows a 1)
     // Lyrics (music only). `lyrics` is null / empty when the song has none: the Lyrics button is then greyed.

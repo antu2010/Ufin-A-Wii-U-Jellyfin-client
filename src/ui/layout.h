@@ -468,7 +468,10 @@ inline NpLayout npLayoutNow() { return npLayout(npLyr()); }
 // Count = the four transport buttons (the movie remote shows only those). A music queue also shows two toggle
 // buttons either side of them -- Shuffle on the left, Repeat on the right -- numbered after the transport ones
 // so one index says which was touched (hitTestNowPlayingToggles below).
-enum class NpButton { SeekBack = 0, PlayPause = 1, SeekForward = 2, Stop = 3, Count = 4, Shuffle = 4, Repeat = 5, Lyrics = 6, LyricsSync = 7 };
+// The movie remote's previous / next chapter buttons take the Shuffle / Repeat slots (same numbers on purpose: one
+// screen never has both, and every look-and-feel path that keys off those two slots then works for them unchanged).
+enum class NpButton { SeekBack = 0, PlayPause = 1, SeekForward = 2, Stop = 3, Count = 4, Shuffle = 4, Repeat = 5, Lyrics = 6, LyricsSync = 7,
+                      ChapterPrev = 4, ChapterNext = 5 };
 
 // Material 3 Expressive "Customize shapes" sizes: the user's width / height for the play / pause button [0], the seek
 // and stop buttons [1] and the toggles (shuffle, repeat, lyrics) [2], as multipliers. `active` = the look is on, so
@@ -517,8 +520,9 @@ inline Rect npButtonRect(int index) {
     return r;
 }
 
-// The Shuffle / Repeat toggles of a music queue: smaller round buttons level with the transport row, Shuffle
-// to the left of seek-back and Repeat to the right of stop.
+// The Shuffle / Repeat toggles of a music queue (and the movie remote's previous / next chapter buttons, in the
+// same places): smaller round buttons level with the transport row, Shuffle / previous chapter to the left of
+// seek-back and Repeat / next chapter to the right of stop.
 inline Rect npToggleRect(NpButton which) {
     const float w = layout::NP_TOGGLE_SIZE * npCustom().sw[2], h = layout::NP_TOGGLE_SIZE * npCustom().sh[2];
     const Rect first = npButtonRect(0), last = npButtonRect((int)NpButton::Count - 1);
@@ -724,24 +728,25 @@ inline Rect vsCard(int qualityRows) {
     c.w = layout::VS_W;
     c.x = layout::SCREEN_W - 24.0f - c.w;
     c.y = g.bottom() + 10.0f;
-    c.h = 54.0f + 26.0f + qualityRows * layout::VS_ROW + 14.0f + 2.0f * 52.0f + 12.0f;
+    c.h = 54.0f + 26.0f + qualityRows * layout::VS_ROW + 14.0f + 3.0f * 52.0f + 12.0f;
     return c;
 }
 inline Rect vsQualityRow(int i) {
     const Rect c = vsCard(9);
     return Rect{c.x + 12.0f, c.y + 80.0f + i * layout::VS_ROW, c.w - 24.0f, layout::VS_ROW - 3.0f};
 }
-// The Audio (0) and Subtitles (1) rows under the quality list.
+// The Audio (0), Subtitles (1) and Aspect (2) rows under the quality list.
 inline Rect vsTrackRow(int k, int qualityRows) {
     const Rect c = vsCard(qualityRows);
     return Rect{c.x + 12.0f, c.y + 80.0f + qualityRows * layout::VS_ROW + 14.0f + k * 52.0f, c.w - 24.0f, 46.0f};
 }
 inline Rect vsArrow(const Rect& row, bool right) { return Rect{right ? row.right() - 46.0f : row.x, row.y, 46.0f, row.h}; }
-// -1 outside the card, -2 on the card, 0.. a quality row, 100 / 101 = audio < >, 102 / 103 = subtitles < >.
+// -1 outside the card, -2 on the card, 0.. a quality row, 100 / 101 = audio < >, 102 / 103 = subtitles < >,
+// 104 / 105 = aspect (Fit / Stretch) < >.
 inline int hitTestVideoSettings(float x, float y, int qualityRows) {
     if (!vsCard(qualityRows).contains(x, y)) return -1;
     for (int i = 0; i < qualityRows; i++) if (vsQualityRow(i).contains(x, y)) return i;
-    for (int k = 0; k < 2; k++) {
+    for (int k = 0; k < 3; k++) {
         const Rect r = vsTrackRow(k, qualityRows);
         if (vsArrow(r, false).contains(x, y)) return 100 + 2 * k;
         if (vsArrow(r, true).contains(x, y)) return 101 + 2 * k;

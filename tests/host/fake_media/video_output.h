@@ -6,6 +6,8 @@
 extern "C" {
 #include <libavcodec/avcodec.h>
 }
+#include "video_scale.h"
+
 #include <cstdint>
 #include <functional>
 
@@ -14,7 +16,10 @@ using VideoPresenter = std::function<void(const VideoDrawFn& drawVideo)>;
 
 class VideoOutput {
 public:
-    bool init(int width, int height, double) { width_ = width; height_ = height; return width > 0 && height > 0; }
+    bool init(int width, int height, double, videoscale::Mode mode = videoscale::kDefault) {
+        width_ = width; height_ = height; lastScaleMode = mode;
+        return width > 0 && height > 0;
+    }
     void renderFrame(AVFrame* frame) {
         if (!frame) return;
         framesShown++;
@@ -25,9 +30,11 @@ public:
     void shutdown() {}
     void setPresenter(VideoPresenter p) { presenter_ = std::move(p); }
     void presentLast() {}
+    void setScaleMode(videoscale::Mode mode) { lastScaleMode = mode; }
     const char* lastError() const { return "fake video output"; }
 
     static inline int framesShown = 0;
+    static inline videoscale::Mode lastScaleMode = videoscale::kDefault; // what Player passed to init()
     // Optional hook: called (on Player's thread) for every frame shown, so a
     // test can record when it was shown and which frame it was.
     static inline std::function<void(AVFrame*)> onFrame;

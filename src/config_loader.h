@@ -10,6 +10,7 @@
 #pragma once
 #include "h264_profile.h"
 #include "profiles.h"
+#include "video_scale.h"
 #include "video_size.h"
 #include <cctype>
 #include <cstdint>
@@ -106,6 +107,8 @@ struct UfinConfig {
     // Playback
     bool autoplayNext = true;      // next episode after a countdown
     bool gamepadOffInVideo = false; // turn the GamePad screen off during TV playback
+    bool syncplayIgnoreWait = false;   // SyncPlay: the group never waits for this console
+    int syncplayDriftSeconds = 0;      // SyncPlay: re-sync when this far off the group (0 = never)
     bool alwaysDefaultTracks = false; // true: start videos with the default audio / subtitles instead of asking first
 
     // Diagnostic/testing escape hatch for the h264_wiiu macroblock-alignment
@@ -127,6 +130,11 @@ struct UfinConfig {
     // The release the user chose "Don't remind me" for on the start-up prompt ("1.3.1"); only that
     // version is skipped -- a newer one prompts again. Settings > Check for updates still shows it.
     std::string skippedUpdateVersion;
+
+    // Settings > Video scaling: Fit keeps the picture's aspect ratio (bars where needed), Stretch fills the
+    // whole screen and distorts it. "video_scaling": "fit" | "stretch"; absent or anything else = Fit, so
+    // a config.json from an older Ufin behaves exactly as before.
+    videoscale::Mode videoScaling = videoscale::kDefault;
 
     // Optional video transcode settings (see JellyfinClient::
     // buildVideoStreamUrl for what they mean and why the defaults are

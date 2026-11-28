@@ -496,11 +496,65 @@ static void parseTracks(cJSON* mediaStreams, VideoInfo& out) {
     }
 }
 
+// The item's "Chapters" array: [{"StartPositionTicks": 0, "Name": "Opening", "ImagePath": ..., "ImageTag": ...}, ...]
+// (Jellyfin's ChapterInfo; it is in the item response by default, which is why getVideoInfo does not ask for it with
+// Fields= -- naming any field would trim the response to just those, and drop the MediaStreams read above). Ticks are
+// 100 ns units, like RunTimeTicks. StartPositionTicks is a non-nullable number server side but an entry without one is
+// read as 0 rather than rejected, so a first chapter whose zero was omitted survives; Name may be null or missing.
+// Entries that are not objects, or whose start is not a number, are skipped. chapters::tidy then orders and cleans
+// the list (a server-side order is not relied on).
+static void parseChapters(cJSON* chapterArray, double durationSeconds, chapters::List& out) {
+    out.clear();
+    if (!cJSON_IsArray(chapterArray)) return;
+    cJSON* entry;
+    cJSON_ArrayForEach(entry, chapterArray) {
+        if (!cJSON_IsObject(entry)) continue;
+        chapters::Chapter c;
+        cJSON* ticks = cJSON_GetObjectItem(entry, "StartPositionTicks");
+        if (ticks && !cJSON_IsNull(ticks)) {
+            if (!cJSON_IsNumber(ticks)) continue;
+            c.startSeconds = ticks->valuedouble / 10000000.0; // (a double: tick counts of long films overflow an int)
+        }
+        c.name = jsonString(entry, "Name");
+        out.push_back(std::move(c));
+    }
+    chapters::tidy(out, durationSeconds);
+}
+
 bool JellyfinClient::getLyrics(const std::string& itemId, lyrics::Lyrics& out) {
     out = lyrics::Lyrics{};
     HttpResponse resp = http_get(host_, port_, "/Audio/" + itemId + "/Lyrics", authHeader());
     if (!resp.success) return false;
     return lyrics::parse(resp.body, out);
+}
+
+bool JellyfinClient::getItem(const std::string& itemId, JellyfinItem& out) {
+    HttpResponse resp = http_get(host_, port_, "/Users/" + user_id_ + "/Items/" + itemId, authHeader());
+    if (!resp.success) {
+        last_error_ = "getItem failed (status " + std::to_string(resp.status_code) + ")";
+        return false;
+    }
+    cJSON* json = cJSON_Parse(resp.body.c_str());
+    if (!json) {
+        last_error_ = "could not parse item JSON";
+        return false;
+    }
+    // The single-item endpoint returns the object itself; parseItemsArray wants a list, so wrap it (by reference:
+    // the list does not own it).
+    std::vector<JellyfinItem> one;
+    cJSON* list = cJSON_CreateArray();
+    if (list) {
+        cJSON_AddItemReferenceToArray(list, json);
+        parseItemsArray(list, one);
+        cJSON_Delete(list);
+    }
+    cJSON_Delete(json);
+    if (one.empty()) {
+        last_error_ = "item not found";
+        return false;
+    }
+    out = one[0];
+    return true;
 }
 
 bool JellyfinClient::getVideoInfo(const std::string& itemId, VideoInfo& out) {
@@ -520,6 +574,8 @@ bool JellyfinClient::getVideoInfo(const std::string& itemId, VideoInfo& out) {
 
     cJSON* runTime = cJSON_GetObjectItem(json, "RunTimeTicks");
     if (cJSON_IsNumber(runTime)) out.runTimeTicks = (int64_t)runTime->valuedouble;
+
+    parseChapters(cJSON_GetObjectItem(json, "Chapters"), out.runTimeTicks / 10000000.0, out.chapters);
 
     // Item-level Width/Height are present for video items; the
     // MediaStreams entry carries the display aspect ratio (which for

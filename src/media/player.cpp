@@ -184,7 +184,7 @@ PlayResult Player::play(const std::string& host, int port, const std::string& pa
     VideoOutput video;
     if (hasVideo) {
         if (options.presentVideo) video.setPresenter(options.presentVideo);
-        if (!video.init(decoder.videoWidth(), decoder.videoHeight(), options.displayAspect)) {
+        if (!video.init(decoder.videoWidth(), decoder.videoHeight(), options.displayAspect, options.scaleMode)) {
             last_error_ = "VideoOutput::init failed: " + std::string(video.lastError());
             decoder.close();
             return PlayResult::Error;
@@ -497,7 +497,13 @@ PlayResult Player::play(const std::string& host, int port, const std::string& pa
             // Audio-only: nothing else to wait for -- start now. With
             // video, start() happens when the first frame is shown so the
             // two begin together (see audioNotStartedYet below).
-            if (!hasVideo && hasAudio) audio.start();
+            if (!hasVideo && hasAudio) {
+                if (options.startPaused) {
+                    paused_ = true; // held before it ever makes a sound; syncClockHold below keeps the books
+                    audio.setPaused(true);
+                }
+                audio.start();
+            }
 
             stateMachine.startupComplete();
             OSReport("Ufin: playback state %s -> %s\n", playbackStateName(PlaybackState::StartupBuffering),
@@ -533,6 +539,9 @@ PlayResult Player::play(const std::string& host, int port, const std::string& pa
     bool haveHeld = false;
     double lastRenderedPts = NAN;
     int framesRendered = 0;
+    // startPaused's hold on the first picture lasts only until the group has said anything about pausing: a Resume that
+    // arrives before the first frame is on screen (it often does) must not be undone when that frame lands.
+    bool holdAtStart = options.startPaused;
     uint64_t renderUs = 0, renderCount = 0, renderMaxUs = 0; // render thread only, reset each log line
     int framesDropped = 0;
     const double loopStartTime = nowSeconds();
@@ -553,7 +562,10 @@ PlayResult Player::play(const std::string& host, int port, const std::string& pa
     // or create a timestamp jump, and A/V stays where it was. The two reasons
     // are tracked separately (paused_ vs the state machine); the hold is
     // simply their OR, applied here in exactly one place.
-    bool clockHeld = false;
+    // Audio-only startPaused sets paused_ and pauses the device itself before this point, so the books start
+    // as "held". Otherwise the first SetPaused(false) would look like "nothing changed" and the device would
+    // stay paused: a silent track whose clock never moves.
+    bool clockHeld = (!hasVideo && hasAudio && options.startPaused);
     auto syncClockHold = [&](double at) {
         const bool hold = paused_ || stateMachine.buffering();
         if (hold == clockHeld) return;
@@ -632,7 +644,20 @@ PlayResult Player::play(const std::string& host, int port, const std::string& pa
             volume_ = cmd.volume < 0.0 ? 0.0 : (cmd.volume > 1.0 ? 1.0 : cmd.volume);
             if (hasAudio) audio.setVolume((float)volume_);
         }
+        if (cmd.kind == PlayerCommand::Kind::SetScaleMode && hasVideo) {
+            // Only the quad changes, so this is instant and needs no new stream. Redraw the frame on screen so it
+            // shows even while paused; while playing the next frame would anyway.
+            video.setScaleMode(cmd.scaleMode);
+            video.presentLast();
+        }
+        if (cmd.kind == PlayerCommand::Kind::SetPaused && paused_ != cmd.pause) {
+            holdAtStart = false;
+            paused_ = cmd.pause;
+            OSReport("Ufin: %s at %.1fs (set)\n", paused_ ? "paused" : "resumed", last_position_);
+            syncClockHold(nowSeconds());
+        }
         if (cmd.kind == PlayerCommand::Kind::TogglePause) {
+            holdAtStart = false;
             paused_ = !paused_;
             OSReport("Ufin: %s at %.1fs\n", paused_ ? "paused" : "resumed", last_position_);
             syncClockHold(nowSeconds());
@@ -838,6 +863,13 @@ PlayResult Player::play(const std::string& host, int port, const std::string& pa
         haveHeld = false;
         lastRenderedPts = pts;
         framesRendered++;
+
+        if (holdAtStart && framesRendered == 1) {
+            // Hold on the first picture (see PlayOptions::startPaused). Before audio.start(), which keeps the
+            // device paused, so no sound leaks out.
+            paused_ = true;
+            syncClockHold(nowSeconds());
+        }
 
         if (audioNotStartedYet) {
             // First picture is up -- let the sound begin, and let

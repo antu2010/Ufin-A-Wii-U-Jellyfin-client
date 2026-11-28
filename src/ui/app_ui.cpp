@@ -1592,6 +1592,22 @@ static void drawIconRaw(Icon icon, float cx, float cy, float s, ImU32 c) {
             d->AddCircleFilled(ImVec2(cx, cy + h * 0.5f), t * 0.9f, c, 10);
             break;
         }
+        case Icon::SyncPlay: {
+            // Three people, as on the Jellyfin web client's SyncPlay button: one in front, one on each side.
+            // Drawn so they touch only at the shoulders' feet, which keeps the shape readable in one colour
+            // (no background-coloured gaps, which would show on a highlighted sidebar row).
+            const float PI = 3.14159265f;
+            for (int side = -1; side <= 1; side += 2) {
+                const float x = cx + (float)side * h * 0.98f;
+                d->AddCircleFilled(ImVec2(x, cy - h * 0.28f), h * 0.22f, c, 16);
+                d->PathArcTo(ImVec2(x, cy + h * 0.80f), h * 0.40f, PI, 2.0f * PI, 14);
+                d->PathFillConvex(c);
+            }
+            d->AddCircleFilled(ImVec2(cx, cy - h * 0.42f), h * 0.30f, c, 20);
+            d->PathArcTo(ImVec2(cx, cy + h * 0.80f), h * 0.55f, PI, 2.0f * PI, 18);
+            d->PathFillConvex(c);
+            break;
+        }
         case Icon::None:
             break;
     }
@@ -2541,10 +2557,13 @@ void drawNowPlaying(const NowPlayingModel& m) {
     // Shuffle / Repeat (music queues only). OFF: a plain dim button, icon grey, caption "off". ON: the button is
     // filled with the accent colour, the icon white, the caption written in the accent colour -- so it is clear at
     // a glance which are active. Repeat has a third state: "repeat one" is lit too, with a 1 on the icon.
-    if (m.queueControls) {
+    // The movie remote's previous / next chapter buttons are drawn here too, in the same two slots and the same look
+    // (never lit: they are actions, not switches), with a skip-to-start / skip-to-end icon instead.
+    if (m.queueControls || m.chapterControls) {
+        const bool chapters = m.chapterControls;
         for (int w = (int)ui::NpButton::Shuffle; w <= (int)ui::NpButton::Repeat; w++) {
-            const bool isShuffle = (w == (int)ui::NpButton::Shuffle);
-            const bool on = isShuffle ? m.shuffleOn : m.repeatMode != 0;
+            const bool isShuffle = (w == (int)ui::NpButton::Shuffle); // (chapters: previous)
+            const bool on = !chapters && (isShuffle ? m.shuffleOn : m.repeatMode != 0);
             const ui::Rect r = ui::npToggleRect((ui::NpButton)w);
             float cx = r.x + r.w * 0.5f;
             const float cy = r.y + r.h * 0.5f, rad = std::min(r.w, r.h) * 0.5f;
@@ -2571,7 +2590,7 @@ void drawNowPlaying(const NowPlayingModel& m) {
             const ImU32 ic = g_m3e ? (on ? onMain() : g_m3c.onSecondaryContainer)
                                    : (on ? IM_COL32(0xFF, 0xFF, 0xFF, 0xFF) : IM_COL32(0xA0, 0xA5, 0xAE, 0xB0));
             M3eFxScope fxs;
-            if (g_m3e) // the icon pops (shuffle wiggles, repeat spins a turn) when its toggle comes on or changes mode
+            if (g_m3e && !chapters) // the icon pops (shuffle wiggles, repeat spins a turn) when its toggle comes on or changes mode
                 // shuffle flips over (the order is swapped), repeat turns a full lap -- on every press, whatever the state
                 fxs.begin(isShuffle ? 3100u : 3200u, true,
                           isShuffle ? m3e::IconFxStyle{0.14f, 0.0f, 0.0f, 0.0f, 5.2f, true} : m3e::IconFxStyle{0.12f, 0.0f, 0.0f, 6.2832f, 0.0f, true},
@@ -2580,7 +2599,15 @@ void drawNowPlaying(const NowPlayingModel& m) {
             ImDrawList* d = dl();
             auto arrowRight = [&](float x, float y) { d->AddTriangleFilled(ImVec2(x + s * 0.42f, y), ImVec2(x - s * 0.1f, y - s * 0.32f), ImVec2(x - s * 0.1f, y + s * 0.32f), ic); };
             auto arrowLeft = [&](float x, float y) { d->AddTriangleFilled(ImVec2(x - s * 0.42f, y), ImVec2(x + s * 0.1f, y + s * 0.32f), ImVec2(x + s * 0.1f, y - s * 0.32f), ic); };
-            if (isShuffle) {
+            if (chapters) {
+                // Skip-previous / skip-next: a bar and a triangle pointing at it.
+                const float bx = isShuffle ? cx - s * 0.8f : cx + s * 0.8f;
+                d->AddRectFilled(ImVec2(bx - s * 0.12f, cy - s * 0.8f), ImVec2(bx + s * 0.12f, cy + s * 0.8f), ic, 1.5f);
+                const float dir = isShuffle ? 1.0f : -1.0f; // from the bar towards the triangle's base
+                const float tipX = bx + dir * s * 0.1f;
+                d->AddTriangleFilled(ImVec2(tipX, cy), ImVec2(tipX + dir * s * 1.5f, cy - s * 0.8f),
+                                     ImVec2(tipX + dir * s * 1.5f, cy + s * 0.8f), ic);
+            } else if (isShuffle) {
                 // Two arrows crossing: the order is mixed.
                 d->AddLine(ImVec2(cx - s, cy - s * 0.55f), ImVec2(cx + s * 0.55f, cy + s * 0.55f), ic, th);
                 d->AddLine(ImVec2(cx - s, cy + s * 0.55f), ImVec2(cx + s * 0.55f, cy - s * 0.55f), ic, th);
@@ -2602,7 +2629,8 @@ void drawNowPlaying(const NowPlayingModel& m) {
             }
             fxs.end();
             // The state, written under the button.
-            const char* name = isShuffle ? (on ? "Shuffle on" : "Shuffle off")
+            const char* name = chapters ? (isShuffle ? "Prev chapter" : "Next chapter")
+                             : isShuffle ? (on ? "Shuffle on" : "Shuffle off")
                                          : (m.repeatMode == 0 ? "Repeat off" : (m.repeatMode == 1 ? "Repeat all" : "Repeat one"));
             const float fs = 16.0f;
             const ImVec2 ns = font()->CalcTextSizeA(fs, 1e9f, 0.0f, name);

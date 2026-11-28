@@ -19,10 +19,12 @@
 //    VideoPlane::tex[2].
 //
 //  * The video is drawn aspect-fitted (letterboxed / pillarboxed) into
-//    whatever resolution WHBGfx actually gave us for each target, rather
+//    whatever resolution WHBGfx actually gave us for the target, rather
 //    than assuming 1280x720 -- the TV colour buffer is 1920x1080 on a
-//    1080p TV and 854x480 or 640x480 on a 480p one, and the GamePad is
-//    always 854x480.
+//    1080p TV and 854x480 or 640x480 on a 480p one -- or, in Stretch mode
+//    (Settings > Video scaling), stretched over all of it (video_scale.h).
+//    Only the TV buffer is ever drawn into: the GamePad shows a scaled copy
+//    of it, so both screens follow the mode.
 //
 // SDL2 is deliberately not involved in drawing at all (only audio uses
 // it): SDL2's texture rendering path was confirmed to produce no output
@@ -38,6 +40,8 @@ extern "C" {
 #include <gx2/texture.h>
 #include <gx2/sampler.h>
 #include <gx2/surface.h>
+
+#include "../video_scale.h"
 
 #include <cstdint>
 #include <functional>
@@ -59,8 +63,14 @@ public:
     // asked to encode everything at exactly 1280x720 (see
     // JellyfinClient::buildVideoStreamUrl for why), so a 2.39:1 movie
     // arrives squeezed into 16:9 and this is how it gets un-squeezed.
-    // Pass <= 0 to use width/height.
-    bool init(int width, int height, double displayAspect);
+    // Pass <= 0 to use width/height. scaleMode decides whether that aspect
+    // is kept (Fit) or ignored to fill the screen (Stretch).
+    bool init(int width, int height, double displayAspect,
+              videoscale::Mode scaleMode = videoscale::kDefault);
+
+    // Changes the mode while playing (the playback settings flyout). Takes effect the next time a frame is drawn
+    // (see presentLast). Call from the thread that draws, like everything else here.
+    void setScaleMode(videoscale::Mode scaleMode);
 
     // Uploads one NV12 frame to the GPU and draws + presents it on both
     // screens. Frames of any other pixel format are ignored (logged once).
@@ -95,6 +105,8 @@ private:
 
     int width_ = 0;
     int height_ = 0;
+    double display_aspect_ = 0.0;
+    videoscale::Mode scale_mode_ = videoscale::kDefault;
     char last_error_[256] = {0};
 
     bool shader_loaded_ = false;
@@ -108,9 +120,12 @@ private:
     Plane uv_plane_;  // RG8, width_/2 x height_/2
     int write_index_ = 0;
 
-    // One aspect-fitted quad per target, since their resolutions (and
-    // on a 4:3 TV, aspect) differ. 4 vertices of {x, y, u, v}.
-    void* tv_quad_ = nullptr;
+    // The quad the picture is drawn with: 4 vertices of {x, y, u, v}, built for
+    // the size of the target it was last drawn into (quad_width_/quad_height_)
+    // and rebuilt only if that size changes, so a frame normally allocates
+    // nothing.
+    void* quad_ = nullptr;
+    uint32_t quad_width_ = 0, quad_height_ = 0;
     uint32_t tv_width_ = 0, tv_height_ = 0;
 
     int unsupported_format_logged_ = 0;
@@ -122,7 +137,8 @@ private:
     void fillPlane(Plane& plane, int index, uint8_t byte0, uint8_t byte1);
     void uploadPlane(Plane& plane, int index, const uint8_t* src, int srcLinesize,
                      int bytesPerRow, int rows);
-    void* buildQuad(uint32_t targetWidth, uint32_t targetHeight, double displayAspect);
-    void drawQuad(int readIndex, const void* quad, uint32_t targetWidth, uint32_t targetHeight);
+    void* buildQuad(uint32_t targetWidth, uint32_t targetHeight);
+    const void* quadFor(uint32_t targetWidth, uint32_t targetHeight);
+    void drawQuad(int readIndex, uint32_t targetWidth, uint32_t targetHeight);
     void present(int readIndex);
 };

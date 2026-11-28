@@ -363,6 +363,7 @@ void drawVideoSettings(const NowPlayingModel& m) {
         const std::string label = std::string(k == 0 ? "Audio: " : "Subtitles: ") + (k == 0 ? v.audioLabel : v.subtitleLabel);
         vsChoiceRow(fg, vsTrackRow(k, nq), false, v.cursor == nq + k, has ? label : label + " (no choice)", true, !has);
     }
+    vsChoiceRow(fg, vsTrackRow(2, nq), false, v.cursor == nq + 2, "Aspect: " + v.aspectLabel, true, false);
     if (g_m3e) m3eEntranceEnd(fg, ev, es, card.right() - 30.0f, card.y);
     if (clipped) fg->PopClipRect();
 }

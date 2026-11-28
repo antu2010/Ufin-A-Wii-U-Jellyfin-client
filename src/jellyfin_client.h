@@ -1,4 +1,5 @@
 #pragma once
+#include "chapters.h"
 #include "h264_profile.h"
 
 #include "lyrics.h"
@@ -131,6 +132,13 @@ struct VideoInfo {
     std::vector<MediaTrack> subtitleTracks;
     int defaultAudioIndex = -1;    // stream index, -1 = unknown
     int defaultSubtitleIndex = -1; // -1 = none
+
+    // Chapter markers from the same item response (no extra request), tidied by
+    // chapters::tidy. Empty when the item has none or the field is missing or
+    // malformed -- callers must treat that as "no chapter navigation", never as
+    // an error. Replaced on every getVideoInfo() call, so it always belongs to
+    // the item that was asked about.
+    chapters::List chapters;
 };
 
 // An opened Live TV stream (see openLiveStream). Pass the ids into
@@ -215,6 +223,8 @@ public:
     // fails; fields that couldn't be determined stay at their zero
     // defaults, so callers should fall back to 16:9.
     bool getVideoInfo(const std::string& itemId, VideoInfo& out);
+    // One library item by id (SyncPlay hands over ids only). False if it is gone or not visible to this user.
+    bool getItem(const std::string& itemId, JellyfinItem& out);
 
     // The lyrics of a song (Jellyfin 10.9+). False when it has none -- or the server is older, or the
     // request failed -- which is not an error worth reporting: the player just greys its Lyrics button.
@@ -302,6 +312,10 @@ public:
     const std::string& userName() const { return user_name_; }
     const std::string& accessToken() const { return token_; }
     const std::string& host() const { return host_; }
+    const std::string& deviceId() const { return device_id_; }
+    // The identifying "Authorization: MediaBrowser ..." line (with its \r\n) for requests made outside this
+    // class -- SyncPlay's worker thread makes its own REST calls and opens the /socket WebSocket.
+    std::string requestHeader() const { return authHeader(); }
     int port() const { return port_; }
 
 private:

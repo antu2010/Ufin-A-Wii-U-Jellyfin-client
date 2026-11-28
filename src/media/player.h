@@ -15,6 +15,7 @@
 #include <functional>
 #include <atomic>
 #include "playback_state.h"
+#include "../video_scale.h"
 
 enum class PlayResult {
     Completed,     // reached end of stream normally
@@ -25,16 +26,21 @@ enum class PlayResult {
 
 // What the poll callback wants Player to do.
 struct PlayerCommand {
-    enum class Kind { None, Stop, TogglePause, SeekTo, SetVolume };
+    enum class Kind { None, Stop, TogglePause, SeekTo, SetVolume, SetScaleMode, SetPaused };
     Kind kind = Kind::None;
     double seconds = 0.0; // SeekTo: absolute position in the item
     double volume = 0.0;  // SetVolume: 0..1
+    videoscale::Mode scaleMode = videoscale::kDefault; // SetScaleMode: takes effect on the next frame drawn, no restart
+    bool pause = false;   // SetPaused: the state to be in
 
     static PlayerCommand none() { return PlayerCommand(); }
     static PlayerCommand stop() { PlayerCommand c; c.kind = Kind::Stop; return c; }
     static PlayerCommand togglePause() { PlayerCommand c; c.kind = Kind::TogglePause; return c; }
     static PlayerCommand seekTo(double s) { PlayerCommand c; c.kind = Kind::SeekTo; c.seconds = s; return c; }
     static PlayerCommand setVolume(double v) { PlayerCommand c; c.kind = Kind::SetVolume; c.volume = v; return c; }
+    // Unlike TogglePause this says which state to be in, so a command that arrives twice (SyncPlay) cannot undo itself.
+    static PlayerCommand setPaused(bool p) { PlayerCommand c; c.kind = Kind::SetPaused; c.pause = p; return c; }
+    static PlayerCommand setScaleMode(videoscale::Mode m) { PlayerCommand c; c.kind = Kind::SetScaleMode; c.scaleMode = m; return c; }
 };
 
 // Stream time -> position in the item: see itemPositionFromStreamTime in seek.h.
@@ -45,6 +51,11 @@ struct PlayOptions {
     // JellyfinClient::buildVideoStreamUrl for why this can differ from
     // the decoded frame dimensions.
     double displayAspect = 0.0;
+
+    // Fit (keep displayAspect, bars where needed) or Stretch (fill the whole
+    // screen, ignoring it). Only changes how VideoOutput draws; the decoder
+    // and the stream request are untouched.
+    videoscale::Mode scaleMode = videoscale::kDefault;
 
     // Position in the item (seconds) the stream was requested from, i.e.
     // StartTimeTicks. Makes positionSeconds()/onTick report positions in
@@ -57,6 +68,11 @@ struct PlayOptions {
     // stream (see PlayerCommand::SetVolume for changing it while this
     // call is running).
     double initialVolume = 1.0;
+
+    // Hold at the start: the first picture is shown and then everything stays still (audio-only: it never
+    // starts) until a SetPaused(false) / TogglePause arrives. SyncPlay uses it so a group can load, say it is
+    // ready, and begin together.
+    bool startPaused = false;
 
     // Draws each video frame as part of an app frame (see VideoPresenter
     // in video_output.h) so the app can put its HUD on top. Unset = bare

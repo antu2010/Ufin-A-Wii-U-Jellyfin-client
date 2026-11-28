@@ -613,6 +613,42 @@ static void testQueueToggles() {
     movie.queueControls = true;
     SoftRender b = renderScreen([&] { ui::drawNowPlaying(movie); }, "np_with_toggles");
     CHECK(a.at((int)(sh.x + sh.w * 0.5f), (int)(sh.y + 2)) != b.at((int)(sh.x + sh.w * 0.5f), (int)(sh.y + 2)));
+
+    // The movie remote's chapter buttons take the same two slots (and the same hit rectangles) when the video has
+    // chapters, and are never drawn without them.
+    {
+        static_assert((int)ui::NpButton::ChapterPrev == (int)ui::NpButton::Shuffle, "chapter buttons share the toggle slots");
+        static_assert((int)ui::NpButton::ChapterNext == (int)ui::NpButton::Repeat, "chapter buttons share the toggle slots");
+        ui::NowPlayingModel ch;
+        ch.title = "Episode"; ch.durationSeconds = 1400;
+        SoftRender none = renderScreen([&] { ui::drawNowPlaying(ch); }, "np_chapters_none");
+        ch.chapterControls = true;
+        SoftRender with = renderScreen([&] { ui::drawNowPlaying(ch); }, "np_chapters");
+        const ui::Rect prev = ui::npToggleRect(ui::NpButton::ChapterPrev), next = ui::npToggleRect(ui::NpButton::ChapterNext);
+        auto changed = [&](const ui::Rect& r) {
+            long d = 0;
+            for (int y = (int)r.y; y < (int)(r.y + r.h); y++)
+                for (int x = (int)r.x; x < (int)(r.x + r.w); x++) if (none.at(x, y) != with.at(x, y)) d++;
+            return d;
+        };
+        CHECK(changed(prev) > 500);
+        CHECK(changed(next) > 500);
+        CHECK(ui::hitTestNowPlayingToggles(prev.x + prev.w * 0.5f, prev.y + prev.h * 0.5f) == (int)ui::NpButton::ChapterPrev);
+        CHECK(ui::hitTestNowPlayingToggles(next.x + next.w * 0.5f, next.y + next.h * 0.5f) == (int)ui::NpButton::ChapterNext);
+        // Both captions ("Prev chapter" / "Next chapter") stay on screen and clear of the progress bar's text.
+        CHECK(prev.x > 20.0f && next.x + next.w < ui::layout::SCREEN_W - 20.0f);
+        // The same buttons in the Liquid Glass look: drawn (the area differs from the same screen without them).
+        ui::setGlass(true);
+        ch.chapterControls = false;
+        SoftRender gNone = renderScreen([&] { ui::drawNowPlaying(ch); }, "np_chapters_glass_none");
+        ch.chapterControls = true;
+        SoftRender g = renderScreen([&] { ui::drawNowPlaying(ch); }, "np_chapters_glass");
+        long gd = 0;
+        for (int y = (int)prev.y; y < (int)(prev.y + prev.h); y++)
+            for (int x = (int)prev.x; x < (int)(prev.x + prev.w); x++) if (gNone.at(x, y) != g.at(x, y)) gd++;
+        CHECK(gd > 500);
+        ui::setGlass(false);
+    }
 }
 
 static void testMusicVisualizer() {
@@ -1566,6 +1602,31 @@ static void testHelpWindow() {
     withHelp.sidebar.push_back({"Help", ui::Icon::Help});
     renderScreen([&] { ui::drawBrowser(withHelp); }, "help_sidebar");
     ui::setGlass(false);
+}
+
+// The SyncPlay sidebar entry (three people) draws, in the full seven-entry sidebar, and the icon leaves ink.
+static void testSyncPlayIcon() {
+    ui::BrowserModel m = sampleBrowser(4, 0);
+    m.sidebar = {{"Home", ui::Icon::Home},         {"Live TV", ui::Icon::LiveTv}, {"Search", ui::Icon::Search},
+                 {"Up Next", ui::Icon::Music},     {"SyncPlay", ui::Icon::SyncPlay}, {"Settings", ui::Icon::Settings},
+                 {"Help", ui::Icon::Help}};
+    m.sidebarSelected = 4;
+    m.title = "SyncPlay";
+    m.items.clear();
+    ui::ListEntry g;
+    g.name = "Movie night";
+    g.tag = "2 people";
+    g.detail = "Playing  -  alex, sam";
+    g.icon = ui::Icon::SyncPlay;
+    m.items.push_back(g);
+    SoftRender with = renderScreen([&] { ui::drawBrowser(m); }, "syncplay_page");
+    m.sidebar[4].icon = ui::Icon::None;
+    SoftRender without = renderScreen([&] { ui::drawBrowser(m); }, "syncplay_page_noicon");
+    int differing = 0;
+    for (int y = 0; y < 720; y += 2)
+        for (int x = 0; x < 300; x += 2)
+            if (sr_at_differs(with, without, x, y)) differing++;
+    CHECK(differing > 40); // something was drawn where the icon goes
 }
 
 
@@ -2576,6 +2637,12 @@ static void testScrubAndGear() {
     CHECK(ui::hitTestVideoSettings(a.x + 3, a.y + 3, nq) == 101);
     const ui::Rect s = ui::vsArrow(ui::vsTrackRow(1, nq), false);
     CHECK(ui::hitTestVideoSettings(s.x + 3, s.y + 3, nq) == 102);
+    // The Aspect row (Fit / Stretch) is the third row, inside the card, with its own < > ids.
+    const ui::Rect asp = ui::vsTrackRow(2, nq);
+    CHECK(asp.y >= ui::vsTrackRow(1, nq).bottom() && asp.bottom() <= card.bottom() && asp.right() <= card.right());
+    CHECK(ui::hitTestVideoSettings(ui::vsArrow(asp, false).x + 3, asp.y + 3, nq) == 104);
+    CHECK(ui::hitTestVideoSettings(ui::vsArrow(asp, true).x + 3, asp.y + 3, nq) == 105);
+    CHECK(ui::hitTestVideoSettings(asp.x + asp.w * 0.5f, asp.y + asp.h * 0.5f, nq) == -2); // between the arrows
     const ui::Style styles[3] = {ui::Style::Plain, ui::Style::LiquidGlass, ui::Style::Expressive};
     for (int si = 0; si < 3; si++) {
         ui::setStyle(styles[si]);
@@ -2585,6 +2652,7 @@ static void testScrubAndGear() {
         for (int i = 0; i < nq; i++) np.settings.qualities.push_back("Preset " + std::to_string(i));
         np.settings.quality = 3; np.settings.hasAudio = true; np.settings.hasSubtitles = true;
         np.settings.audioLabel = "English"; np.settings.subtitleLabel = "Off";
+        np.settings.aspectLabel = si == 0 ? "Fit" : si == 1 ? "Force 16:9" : "Force 4:3";
         for (int i = 0; i < 40; i++) tickFrame([&] { ui::drawNowPlaying(np); });
         SoftRender base = renderScreen([&] { ui::drawNowPlaying(np); }, (std::string("gear_closed") + std::to_string(si)).c_str());
         long drawn = 0;
@@ -3112,6 +3180,7 @@ int main(int argc, char** argv) {
 
     testTrackPrompt();
     testLyricsPlayer();
+    testSyncPlayIcon();
     testTwoPassIcons();
     testCustomization();
     testButtonShapes();

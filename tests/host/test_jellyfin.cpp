@@ -51,6 +51,29 @@ int main() {
     FakeRoute versioned; // MediaSources[0].Id is picked up
     versioned.body = "{\"Id\":\"m4\",\"MediaSources\":[{\"Id\":\"src-4k\",\"MediaStreams\":[{\"Type\":\"Video\",\"Width\":3840,\"Height\":2160}]}]}";
     server.addRoute("/Users/user1/Items/m4", versioned);
+
+    // Chapters, as Jellyfin's ChapterInfo sends them: out of order, a null name, a duplicate start, a junk entry,
+    // a start with no number, a negative start and one beyond the end (RunTimeTicks = 10 min).
+    FakeRoute chaptered;
+    chaptered.body = "{\"Id\":\"m7\",\"RunTimeTicks\":6000000000,\"Chapters\":["
+                     "{\"StartPositionTicks\":3000000000,\"Name\":\"Middle\",\"ImageTag\":\"t\"},"
+                     "{\"StartPositionTicks\":0,\"Name\":\"Opening\"},"
+                     "{\"StartPositionTicks\":4500000000,\"Name\":null},"
+                     "{\"StartPositionTicks\":3000000100,\"Name\":\"Middle again\"},"
+                     "\"not an object\","
+                     "{\"StartPositionTicks\":\"soon\",\"Name\":\"Bad start\"},"
+                     "{\"StartPositionTicks\":-50000000,\"Name\":\"Negative\"},"
+                     "{\"StartPositionTicks\":9000000000,\"Name\":\"Past the end\"}]}";
+    server.addRoute("/Users/user1/Items/m7", chaptered);
+    FakeRoute noZero; // the first chapter's zero omitted
+    noZero.body = "{\"Id\":\"m8\",\"Chapters\":[{\"Name\":\"Intro\"},{\"StartPositionTicks\":600000000,\"Name\":\"Main\"}]}";
+    server.addRoute("/Users/user1/Items/m8", noZero);
+    FakeRoute badChapters; // present but not an array
+    badChapters.body = "{\"Id\":\"m9\",\"Chapters\":{\"oops\":true}}";
+    server.addRoute("/Users/user1/Items/m9", badChapters);
+    FakeRoute nullChapters;
+    nullChapters.body = "{\"Id\":\"m10\",\"Chapters\":null}";
+    server.addRoute("/Users/user1/Items/m10", nullChapters);
     FakeRoute lyr;
     lyr.body = "{\"Metadata\":{\"IsSynced\":true},\"Lyrics\":[{\"Text\":\"Hello\",\"Start\":10000000},{\"Text\":\"World\",\"Start\":30000000}]}";
     server.addRoute("/Audio/s1/Lyrics", lyr);
@@ -117,6 +140,15 @@ int main() {
     {
         auto reqs = server.requests();
         CHECK(contains(reqs.back().headers, "Token=\"tok123\""));
+    }
+
+    // getItem: one item by id (SyncPlay needs the item the group is playing), and a missing one fails cleanly.
+    {
+        JellyfinItem one;
+        CHECK(client.getItem("m1", one));
+        CHECK_STR(one.id, "m1");
+        CHECK(!client.getItem("nosuchitem", one));
+        CHECK(contains(client.requestHeader(), "Token=\"tok123\""));
     }
 
     // getItems replaces the vector contents rather than appending.
@@ -344,6 +376,42 @@ int main() {
     // Media source id from item metadata.
     CHECK(client.getVideoInfo("m4", info));
     CHECK_STR(info.mediaSourceId, "src-4k");
+
+    // Chapters: parsed from the same response (no extra request), ordered, cleaned, in seconds.
+    {
+        const size_t before = server.requests().size();
+        CHECK(client.getVideoInfo("m7", info));
+        CHECK_EQ((int)(server.requests().size() - before), 1);
+        CHECK_EQ((int)info.chapters.size(), 3); // Opening, Middle (its near-duplicate merged), the unnamed one
+        CHECK_NEAR(info.chapters[0].startSeconds, 0.0, 1e-9);
+        CHECK_STR(info.chapters[0].name, "Opening");
+        CHECK_NEAR(info.chapters[1].startSeconds, 300.0, 1e-9);
+        CHECK_STR(info.chapters[1].name, "Middle");
+        CHECK_NEAR(info.chapters[2].startSeconds, 450.0, 1e-9);
+        CHECK_STR(info.chapters[2].name, ""); // null Name is just unnamed
+        CHECK(chapters::navigable(info.chapters));
+
+        // Switching to an item without chapters replaces the list -- nothing is left over from the one before.
+        CHECK(client.getVideoInfo("m1", info));
+        CHECK(info.chapters.empty());
+        CHECK(!chapters::navigable(info.chapters));
+        CHECK(client.getVideoInfo("m7", info));
+        CHECK_EQ((int)info.chapters.size(), 3);
+        CHECK(client.getVideoInfo("m2", info));
+        CHECK(info.chapters.empty());
+
+        // A first chapter whose zero was left out still counts as starting at 0.
+        CHECK(client.getVideoInfo("m8", info));
+        CHECK_EQ((int)info.chapters.size(), 2);
+        CHECK_NEAR(info.chapters[0].startSeconds, 0.0, 1e-9);
+        CHECK_NEAR(info.chapters[1].startSeconds, 60.0, 1e-9);
+
+        // Malformed containers never fail the call or the rest of the metadata.
+        CHECK(client.getVideoInfo("m9", info));
+        CHECK(info.chapters.empty());
+        CHECK(client.getVideoInfo("m10", info));
+        CHECK(info.chapters.empty());
+    }
 
     // Opening a channel: ids come back and go into the stream URL.
     LiveStreamSession live;

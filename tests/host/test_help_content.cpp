@@ -25,7 +25,7 @@ int main() {
             if (x.header) { headers++; CHECK(x.button.empty()); CHECK(!x.action.empty()); }
             else { entries++; CHECK(!x.button.empty()); CHECK(!x.action.empty()); CHECK(x.highlight != 0); }
         }
-        CHECK_EQ(headers, 9);                        // Browsing, Sort menu, Settings, Video, Music, Up Next queue, Add to Queue, Live TV, Anywhere
+        CHECK_EQ(headers, 10);                       // Browsing, Sort menu, Settings, SyncPlay, Video, Music, Up Next queue, Add to Queue, Live TV, Anywhere
         CHECK(entries > 20);
     }
     // Pages are distinct controllers, in a stable order.

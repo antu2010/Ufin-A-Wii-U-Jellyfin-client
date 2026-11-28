@@ -200,20 +200,17 @@ void VideoOutput::uploadPlane(Plane& plane, int index, const uint8_t* src, int s
     GX2Invalidate(GX2_INVALIDATE_MODE_CPU_TEXTURE, surf.image, surf.imageSize);
 }
 
-void* VideoOutput::buildQuad(uint32_t targetWidth, uint32_t targetHeight, double displayAspect) {
+void* VideoOutput::buildQuad(uint32_t targetWidth, uint32_t targetHeight) {
     void* buf = MEMAllocFromDefaultHeapEx(QUAD_BYTES, GX2_VERTEX_BUFFER_ALIGNMENT);
     if (!buf) return nullptr;
 
-    // Aspect-fit: shrink one axis of the fullscreen quad so the picture
-    // keeps displayAspect inside the target, leaving black bars on the
-    // other axis.
-    double targetAspect = (double)targetWidth / (double)targetHeight;
-    float sx = 1.0f, sy = 1.0f;
-    if (displayAspect > targetAspect) {
-        sy = (float)(targetAspect / displayAspect);
-    } else if (displayAspect > 0.0) {
-        sx = (float)(displayAspect / targetAspect);
-    }
+    // Fit shrinks one axis of the fullscreen quad so the picture keeps its
+    // display aspect inside the target (black bars on the other axis);
+    // Stretch leaves both at 1 so it covers the whole target. The maths is
+    // in video_scale.h, where the host tests can reach it.
+    const videoscale::QuadScale q =
+        videoscale::quadScale(scale_mode_, display_aspect_, targetWidth, targetHeight);
+    const float sx = q.sx, sy = q.sy;
 
     // Triangle strip: top-left, bottom-left, top-right, bottom-right.
     // Clip space is y-up; texture row 0 is the top of the picture, so
@@ -229,12 +226,38 @@ void* VideoOutput::buildQuad(uint32_t targetWidth, uint32_t targetHeight, double
     return buf;
 }
 
-bool VideoOutput::init(int width, int height, double displayAspect) {
+// The quad for a target of this size, rebuilding it only when the size is not
+// the one it was built for. The size is the real colour buffer being drawn
+// (the viewport below), not an assumption -- if the console's TV mode changes
+// mid-playback the picture is re-fitted instead of drawn for the old shape.
+// Safe to free the old quad here: every present path ends in
+// WHBGfxFinishRender(), whose GX2DrawDone() means the GPU is finished with the
+// previous frame's vertex data before the next frame is recorded.
+void VideoOutput::setScaleMode(videoscale::Mode scaleMode) {
+    if (scaleMode == scale_mode_) return;
+    scale_mode_ = scaleMode;
+    quad_width_ = quad_height_ = 0; // makes quadFor() build a new quad for the new mode on the next draw
+}
+
+const void* VideoOutput::quadFor(uint32_t targetWidth, uint32_t targetHeight) {
+    if (quad_ && quad_width_ == targetWidth && quad_height_ == targetHeight) return quad_;
+    void* fresh = buildQuad(targetWidth, targetHeight);
+    if (!fresh) return quad_; // out of memory: keep drawing the old one rather than nothing
+    if (quad_) MEMFreeToDefaultHeap(quad_);
+    quad_ = fresh;
+    quad_width_ = targetWidth;
+    quad_height_ = targetHeight;
+    return quad_;
+}
+
+bool VideoOutput::init(int width, int height, double displayAspect, videoscale::Mode scaleMode) {
     width_ = width;
     height_ = height;
     if (displayAspect <= 0.0 && height > 0) displayAspect = (double)width / (double)height;
-    OSReport("Ufin: VideoOutput::init (GX2 NV12) %dx%d display aspect %.3f\n", width, height,
-             displayAspect);
+    display_aspect_ = displayAspect;
+    scale_mode_ = scaleMode;
+    OSReport("Ufin: VideoOutput::init (GX2 NV12) %dx%d display aspect %.3f scaling %s\n", width, height,
+             displayAspect, videoscale::wireName(scaleMode));
 
     if (width <= 0 || height <= 0 || (width % 2) != 0 || (height % 2) != 0) {
         snprintf(last_error_, sizeof(last_error_), "unsupported video size %dx%d", width, height);
@@ -258,8 +281,7 @@ bool VideoOutput::init(int width, int height, double displayAspect) {
     if (!createPlane(y_plane_, GX2_SURFACE_FORMAT_UNORM_R8, compMapR8, width_, height_, "Y")) return false;
     if (!createPlane(uv_plane_, GX2_SURFACE_FORMAT_UNORM_R8_G8, compMapRG8, width_ / 2, height_ / 2, "UV")) return false;
 
-    tv_quad_ = buildQuad(tv_width_, tv_height_, displayAspect);
-    if (!tv_quad_) {
+    if (!quadFor(tv_width_, tv_height_)) {
         snprintf(last_error_, sizeof(last_error_), "quad vertex buffer allocation failed");
         OSReport("Ufin: quad buffer alloc failed\n");
         return false;
@@ -273,7 +295,9 @@ bool VideoOutput::init(int width, int height, double displayAspect) {
     return true;
 }
 
-void VideoOutput::drawQuad(int readIndex, const void* quad, uint32_t targetWidth, uint32_t targetHeight) {
+void VideoOutput::drawQuad(int readIndex, uint32_t targetWidth, uint32_t targetHeight) {
+    const void* quad = quadFor(targetWidth, targetHeight);
+    if (!quad) return;
     // GX2's fixed-function state (blend, culling, depth test, alpha test,
     // viewport, scissor) isn't reset to sane defaults automatically -- set
     // all of it explicitly every draw (as CafeMP does). On real hardware
@@ -313,7 +337,7 @@ void VideoOutput::present(int readIndex) {
         // GX2DrawDone(), so by the time this returns the GPU is done
         // reading this frame's textures -- which is what makes it safe
         // to overwrite the *other* buffer next frame.
-        presenter_([this, readIndex](uint32_t w, uint32_t h) { drawQuad(readIndex, tv_quad_, w, h); });
+        presenter_([this, readIndex](uint32_t w, uint32_t h) { drawQuad(readIndex, w, h); });
         return;
     }
     // Bare frame (ZR test picture): TV, then the same picture copied to
@@ -321,7 +345,7 @@ void VideoOutput::present(int readIndex) {
     WHBGfxBeginRender();
     WHBGfxBeginRenderTV();
     WHBGfxClearColor(0.0f, 0.0f, 0.0f, 1.0f);
-    drawQuad(readIndex, tv_quad_, tv_width_, tv_height_);
+    drawQuad(readIndex, tv_width_, tv_height_);
     WHBGfxFinishRenderTV();
     GX2CopyColorBufferToScanBuffer(WHBGfxGetTVColourBuffer(), GX2_SCAN_TARGET_DRC);
     WHBGfxFinishRender();
@@ -373,7 +397,7 @@ void VideoOutput::renderFrame(AVFrame* frame) {
 void VideoOutput::shutdown() {
     destroyPlane(y_plane_);
     destroyPlane(uv_plane_);
-    if (tv_quad_) { MEMFreeToDefaultHeap(tv_quad_); tv_quad_ = nullptr; }
+    if (quad_) { MEMFreeToDefaultHeap(quad_); quad_ = nullptr; quad_width_ = quad_height_ = 0; }
     if (shader_loaded_) {
         // Only the shader is ours; GX2 stays up (ui::Gfx owns it).
         WHBGfxFreeShaderGroup(&shader_);

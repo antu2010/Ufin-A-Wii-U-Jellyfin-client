@@ -39,6 +39,8 @@ add_executable(ufin
     src/update_check.cpp
     src/http_stream_reader.cpp
     src/jellyfin_client.cpp
+    src/syncplay.cpp
+    src/syncplay_net.cpp
     src/item_labels.cpp
     src/image_cache.cpp
     src/input.cpp
