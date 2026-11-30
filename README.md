@@ -92,6 +92,7 @@ Ufin currently relies on Jellyfin server-side transcoding for its known-good vid
 * Eventually, direct play where possible
 * Custom theming engine with json files
 * Improve playback stability across different network conditions.
+* Companion WUPS plugin to listen to music while playing a game
 
 ## Installation
 
