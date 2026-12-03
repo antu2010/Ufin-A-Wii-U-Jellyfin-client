@@ -82,7 +82,6 @@ A native Jellyfin client for the Nintendo Wii U, because why not XD.
 ### Implemented, but not yet fully tested on real hardware
 
 * 🧪 Quick Connect sign-in
-* 🧪 SyncPlay (watch together): the **SyncPlay** sidebar page lists Jellyfin SyncPlay groups; create one, join one, and play movies, episodes and music in step with the other members (web, phones, other Ufin consoles). Written against Jellyfin's SyncPlay API from memory and tested only against a simulated server; it has not been run on a real Wii U or against a real Jellyfin yet.
 
 Ufin currently relies on Jellyfin server-side transcoding for its known-good video path. The recommended format is 720p30 H.264 Baseline + AAC.
 
