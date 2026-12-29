@@ -314,6 +314,7 @@ public:
             frame_ = frame;
             list_ = list;
             count_ = 0;
+            max_ = MAX_PER_FRAME;
             rects_.clear();
             needFirst_ = true;
         } else if (list != list_) {
@@ -326,7 +327,7 @@ public:
             const Rect& r = rects_[i];
             need = x0 - MARGIN < r.x1 && x1 + MARGIN > r.x0 && y0 - MARGIN < r.y1 && y1 + MARGIN > r.y0;
         }
-        if (need && count_ >= MAX_PER_FRAME) {
+        if (need && count_ >= max_) {
             need = false;
             if ((int)rects_.size() >= MAX_RECTS) rects_.clear();
         }
@@ -339,12 +340,15 @@ public:
         return need;
     }
     int snapshotsThisFrame() const { return count_; }
+    // Fewer snapshots than MAX_PER_FRAME for the rest of this frame (a busy screen).
+    void limit(int most) { max_ = most; }
 
 private:
     struct Rect { float x0, y0, x1, y1; };
     uint64_t frame_ = ~0ull;
     const void* list_ = nullptr;
     int count_ = 0;
+    int max_ = MAX_PER_FRAME;
     bool needFirst_ = true;
     std::vector<Rect> rects_;
 };

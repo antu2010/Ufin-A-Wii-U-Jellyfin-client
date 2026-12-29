@@ -6,6 +6,7 @@
 #include "model3d.h"
 
 #include <imgui.h>
+#include <imgui_internal.h> // (the hand's shading)
 
 #include <algorithm>
 #include <atomic>
@@ -677,6 +678,87 @@ static const float TEXT_S = 19.0f;  // details, hints
 static ImDrawList* dl() { return ImGui::GetBackgroundDrawList(); }
 static ImFont* font() { return ImGui::GetFont(); }
 
+void drawHand(float x, float y, int player, bool pressed) {
+    ImDrawList* d = ImGui::GetForegroundDrawList();
+    // A white glove with a thick rim in the accent colour and the remote's number. It points; while A is held it
+    // closes into a fist. (x, y) is the fingertip. One smooth outline: a start point, then curves.
+    static const float POINT[] = {
+        -7,8,
+        -7,-3,  7,-3,  7,8,        // index fingertip
+        7,15,   8,23,  8,30,
+        9,24,   17,24, 18,31,      // knuckles
+        19,26,  27,27, 27,33,
+        29,30,  35,33, 35,39,
+        36,50,  32,56, 27,62,      // side
+        25,65,  25,68, 24,71,      // wrist
+        19,76,  0,76,  -5,71,
+        -6,66,  -9,62, -13,58,
+        -18,52, -23,47,-22,41,     // thumb
+        -21,34, -13,34,-10,40,
+        -9,42,  -8,44, -7,45,
+        -7,33,  -7,20, -7,8,
+    };
+    static const float FIST[] = {
+        -12,31,
+        -13,19, -1,18, 0,27,
+        1,17,   13,17, 13,27,
+        15,20,  25,21, 25,30,
+        28,25,  35,29, 35,36,
+        36,50,  32,56, 27,62,
+        25,65,  25,68, 24,71,
+        19,76,  0,76,  -5,71,
+        -7,66,  -11,63,-15,59,
+        -21,52, -22,44,-19,40,
+        -17,37, -14,37,-12,39,
+        -12,36, -12,33,-12,31,
+    };
+    const float* c = pressed ? FIST : POINT;
+    const int count = (int)((pressed ? sizeof(FIST) : sizeof(POINT)) / sizeof(float));
+    auto outline = [&](float dy) {
+        d->PathClear();
+        d->PathLineTo(ImVec2(x + c[0], y + c[1] + dy));
+        for (int i = 2; i + 5 < count; i += 6)
+            d->PathBezierCubicCurveTo(ImVec2(x + c[i], y + c[i + 1] + dy), ImVec2(x + c[i + 2], y + c[i + 3] + dy),
+                                      ImVec2(x + c[i + 4], y + c[i + 5] + dy), 10);
+        d->_Path.Size--; // the last curve ends where the first began
+    };
+    // The rim: a round brush run along the outline (round joins -- mitred ones spike between the knuckles). Half of
+    // it is covered by the white fill, so the widest goes first.
+    auto brush = [&](float radius, ImU32 colour) {
+        outline(0.0f);
+        const ImVector<ImVec2> pts = d->_Path; // (AddLine and AddCircleFilled use the path themselves)
+        d->PathClear();
+        for (int i = 0; i < pts.Size; i++) {
+            const ImVec2 p = pts[i], q = pts[(i + 1) % pts.Size];
+            d->AddLine(p, q, colour, radius * 2.0f);
+            d->AddCircleFilled(p, radius, colour, 12);
+        }
+    };
+    const ImU32 rim = g_accent.main;
+    outline(5.0f);
+    d->PathFillConcave(IM_COL32(0, 0, 0, 70));       // shadow
+    brush(6.0f, IM_COL32(20, 24, 32, 255));          // a fine dark edge, for pale accents and pictures
+    brush(5.0f, rim);
+    outline(0.0f);
+    d->PathFillConcave(IM_COL32(255, 255, 255, 255));
+    // soft shading towards the wrist
+    outline(0.0f);
+    const int first = d->VtxBuffer.Size;
+    d->PathFillConcave(IM_COL32(255, 255, 255, 255));
+    ImGui::ShadeVertsLinearColorGradientKeepAlpha(d, first, d->VtxBuffer.Size, ImVec2(x, y + 34), ImVec2(x, y + 76),
+                                                  IM_COL32(255, 255, 255, 255), IM_COL32(196, 201, 212, 255));
+    const ImU32 crease = IM_COL32(150, 156, 170, 255);
+    auto line = [&](float x0, float y0, float y1) { d->AddLine(ImVec2(x + x0, y + y0), ImVec2(x + x0, y + y1), crease, 2.0f); };
+    if (pressed) { line(0, 27, 40); line(13, 27, 40); line(25, 30, 42); }
+    else { line(8, 30, 43); line(18, 31, 43); line(27, 33, 44); }
+    const char digit[2] = {(char)('1' + (player & 3)), 0};
+    const float size = 27.0f;
+    const ImVec2 ts = font()->CalcTextSizeA(size, 1e9f, 0.0f, digit);
+    const ImVec2 at(x + 7.0f - ts.x * 0.5f, y + 57.0f - ts.y * 0.5f);
+    d->AddText(font(), size, at, rim, digit);
+    d->AddText(font(), size, ImVec2(at.x + 1.0f, at.y), rim, digit); // (heavier)
+}
+
 static ImVec2 textSize(float size, const std::string& text) {
     return font()->CalcTextSizeA(size, 1e9f, 0.0f, text.c_str());
 }
@@ -1282,8 +1364,11 @@ static void m3eSurface(ImDrawList* d, float x0, float y0, float x1, float y1, fl
 static void m3eBackdropShapes();
 static void m3eButton(const Rect& r, ImU32 fill, bool focus, ImDrawList* onList = nullptr);
 static void drawFabs(const BrowserModel& m);
+static void drawCoverFlow(const BrowserModel& m);
+static void drawMiniPlayer(const MiniPlayerModel& mp);
+static void drawWaveform(ImDrawList* d, float x, float y, float w, float h, const float* levels, ImU32 c);
 static void drawSortMenu(const BrowserModel& m);
-static void drawRowAdd(const Rect& row, bool hot);
+static void drawRowAdd(const Rect& row, bool hot, bool playing);
 static void m3eTransportButton(ImDrawList* d, float cx, float cy, float halfW, float halfH, float sw, float sh, ImU32 fill, bool pressed, float radFrac, int slot, int shape);
 static void m3eFillShape(ImDrawList* d, float cx, float cy, float hw, float hh, int shape, float R, float press, ImU32 fill,
                          float sw = 1.0f, float sh = 1.0f);
@@ -1317,7 +1402,7 @@ static float m3eRowPush(int rank, float p);
 static uint32_t g_pulseCount = 0;
 void pulse() { g_pulseTime = ImGui::GetTime(); g_pulseCount++; }
 static void m3eCookieImage(ImDrawList* d, ImTextureID tex, float cx, float cy, float r, int lobes, float amp, float rot, ImVec2 uv0, ImVec2 uv1, ImU32 tint);
-static void m3eProgressLine(ImDrawList* d, float x, float y, float w, float h, float frac, bool moving);
+static void m3eProgressLine(ImDrawList* d, float x, float y, float w, float h, float frac, bool moving, float scale = 1.0f);
 static void m3eEntranceBegin(ImDrawList* d, uint32_t key, int& vtxStart, float& s);
 static void m3eEntranceEnd(ImDrawList* d, int vtxStart, float s, float cx, float cy);
 static void m3eDialogScrim(ImDrawList* d, float amt, int& vtxStart);
@@ -2071,6 +2156,8 @@ void drawBrowser(const BrowserModel& m) {
     const int visible = layout::visibleRows();
     if (total == 0) {
         text(TEXT_M, layout::CONTENT_X + 8, layout::LIST_TOP + 20, col::MUTED, m.emptyMessage, layout::CONTENT_W);
+    } else if (m.coverFlow) {
+        drawCoverFlow(m); // Cover Flow: a row of DVD cases / vinyl sleeves instead of list rows (coverflow_draw.inc)
     } else {
         ListWindow w = computeListWindow(total, m.selected, visible);
         // Grouped rows (the palette editor) are ONE long panel, not a button each: the panel is drawn first, and
@@ -2126,7 +2213,7 @@ void drawBrowser(const BrowserModel& m) {
             const bool chipRow = e.widget.kind == RowWidget::Kind::Swatches || e.widget.kind == RowWidget::Kind::Shapes;
             const std::string shownName = (chipRow && !e.tag.empty()) ? e.name + "  -  " + e.tag : e.name;
             float tagW = (chipRow || e.tag.empty() ? 0.0f : std::min(textSize(TEXT_S, e.tag).x, r.w * 0.35f) + 24.0f) +
-                         (e.favorite ? 30.0f : 0.0f) + (e.addable ? 50.0f : 0.0f);
+                         (e.favorite ? 30.0f : 0.0f) + (e.addable ? 50.0f : 0.0f) + (e.playing ? layout::ROW_WAVE_SLOT : 0.0f);
             float nameW = r.right() - 18 - tagW - x;
             if (e.widget.kind != RowWidget::Kind::None) nameW = std::min(nameW, rowWidgetLeft(e, r) - x);
             bool twoLines = !e.detail.empty();
@@ -2140,7 +2227,11 @@ void drawBrowser(const BrowserModel& m) {
             if (twoLines) text(TEXT_S, x, r.y + 39, fade(hot ? ((g_m3e || g_custom) ? onHot : IM_COL32(0xDD, 0xEE, 0xF7, 0xFF)) : col::MUTED), e.detail, nameW);
             if (e.widget.kind != RowWidget::Kind::None) drawRowWidget(e, r, hot);
             float tagRight = r.right() - 18;
-            if (e.addable) { drawRowAdd(r, hot); tagRight -= 50; }
+            if (e.playing) { // the waveform takes the far right; everything else moves over
+                drawWaveform(dl(), r.right() - 44.0f, r.y + r.h * 0.5f - 13.0f, 30.0f, 26.0f, m.mini.levels, hot ? onHot : accentMain());
+                tagRight -= layout::ROW_WAVE_SLOT;
+            }
+            if (e.addable) { drawRowAdd(r, hot, e.playing); tagRight -= 50; }
             if (e.favorite) {
                 drawIcon(Icon::Heart, tagRight - 10, r.y + r.h * 0.5f, 18.0f, rgb(0xFF5C8A));
                 tagRight -= 30;
@@ -2161,6 +2252,7 @@ void drawBrowser(const BrowserModel& m) {
     }
 
     drawFabs(m);
+    drawMiniPlayer(m.mini);
     drawHints(m.hints, layout::CONTENT_X, layout::FOOTER_Y);
     drawSortMenu(m);
     drawUsageCelebration(); // hidden easter egg: over everything, only while it is running
@@ -3689,4 +3781,6 @@ void applyTheme() {
 #include "m3e_draw.inc"
 #include "profiles_ui.inc"
 #include "library_ui.inc"
+#include "coverflow_draw.inc"
+#include "miniplayer_draw.inc"
 #include "queue_ui.inc"

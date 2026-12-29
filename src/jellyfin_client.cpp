@@ -220,6 +220,7 @@ static void parseItemsArray(cJSON* items, std::vector<JellyfinItem>& out) {
         ji.dateCreated = jsonString(item, "DateCreated");
         ji.premiereDate = jsonString(item, "PremiereDate");
         ji.album = jsonString(item, "Album");
+        ji.albumId = jsonString(item, "AlbumId");
         ji.playlistItemId = jsonString(item, "PlaylistItemId");
         {
             cJSON* cr = cJSON_GetObjectItem(item, "CommunityRating");

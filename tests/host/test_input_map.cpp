@@ -2,7 +2,38 @@
 #include "check.h"
 #include "input_map.h"
 
+static void testPointer() {
+    CHECK(pad::fromPro(pad::pro::STICK_R_CLICK) == pad::STICK_R_CLICK);
+    pad::PointerFilter p;
+    p.step(true, 100, 100, true, true, false, 0); // not moved yet: A stays A
+    CHECK(!p.visible() && !p.pressing());
+    p.step(true, 200, 100, false, false, false, 10);
+    CHECK(p.visible());
+    p.step(true, 200, 100, true, true, false, 20);
+    CHECK(p.pressing());
+    p.step(true, 201, 100, false, false, false, 30);
+    CHECK(!p.pressing() && p.visible());
+    p.step(true, 201, 100, false, false, true, 40); // the d-pad puts it away
+    CHECK(!p.visible());
+    p.step(true, 230, 100, false, false, false, 50); // a small wobble does not bring it back
+    CHECK(!p.visible());
+    p.step(true, 400, 100, false, false, false, 60);
+    CHECK(p.visible());
+    p.step(true, 400, 100, false, false, false, 60000); // held still: it stays
+    CHECK(p.visible());
+    p.step(true, 400, 100, true, true, false, 60010);
+    p.step(true, 420, 110, false, true, false, 60020); // a shaky click stays where it clicked
+    CHECK(p.pressing() && p.x() == 400.0f && p.y() == 100.0f);
+    p.step(true, 600, 100, false, true, false, 60030); // a real movement drags
+    CHECK(p.x() > 500.0f);
+    p.step(false, 0, 0, false, false, false, 60100); // the sensor bar lost for a moment
+    CHECK(p.visible());
+    p.step(false, 0, 0, false, false, false, 60030 + pad::PointerFilter::LOST_MS + 1);
+    CHECK(!p.visible());
+}
+
 int main() {
+    testPointer();
     using namespace pad;
     // Wii Remote alone: D-pad, A/B, 1->X, 2->Y, +/-/HOME.
     CHECK_EQ(fromWiimote(wiimote::UP), UP);

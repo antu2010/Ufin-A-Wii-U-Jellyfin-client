@@ -307,9 +307,9 @@ static void m3eMessageBadge(float x, float y, bool busy, bool error) {
 // them (the vertical handle sits in it), wavelength 40 dp, wave amplitude 3 dp (10 dp tall in all), round caps, and a 4 dp stop dot near the
 // end of the track. The played wave travels while playing and eases flat when paused; its first and last 6 px
 // are locked to the centre line and the wave grows smoothly out of it.
-static void m3eProgressLine(ImDrawList* d, float x, float y, float w, float h, float frac, bool moving) {
+static void m3eProgressLine(ImDrawList* d, float x, float y, float w, float h, float frac, bool moving, float scale) {
     static float amp = 0.0f; // eased: a pause settles the wave instead of snapping it flat
-    const float dp = 1.5f;
+    const float dp = 1.5f * scale; // (smaller in the mini player)
     const float target = moving ? 3.0f * dp : 0.0f;
     amp += (target - amp) * std::min(1.0f, m3eDt() * 7.0f);
     if (std::fabs(target - amp) < 0.02f) amp = target;

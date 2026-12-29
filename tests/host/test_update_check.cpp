@@ -51,7 +51,7 @@ static FetchResult down(const char* why) {
 
 int main() {
     // --- this build -----------------------------------------------------------
-    CHECK_EQ(std::string(ufin::kVersion), std::string("1.3.0"));
+    CHECK_EQ(std::string(ufin::kVersion), std::string("1.4.0"));
     CHECK(parseVersion(ufin::kVersion).valid);
 
     // --- versions -------------------------------------------------------------

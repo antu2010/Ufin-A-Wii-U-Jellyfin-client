@@ -32,3 +32,4 @@ ufin-*.patch
 bgm.mp3
 build/
 config.json
+dist/

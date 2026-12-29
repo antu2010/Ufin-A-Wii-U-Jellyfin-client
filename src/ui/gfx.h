@@ -22,6 +22,8 @@ public:
     // CRT easter egg: when on, every frame (video included) gets the
     // scanline / vignette overlay.
     void setCrt(bool on) { crt_ = on; }
+    // Menu frames don't wait for the GPU (config.json "gpu_overlap", on by default).
+    void setOverlap(bool on) { overlap_ = on; }
     bool crt() const { return crt_; }
 
     // Liquid Glass appearance (see glass_core.h): allocates (on) or releases
@@ -48,6 +50,9 @@ public:
     void frame(const std::function<void()>& build,
                const std::function<void(uint32_t width, uint32_t height)>& underlay = {});
 
+    // Inside another renderer's TV pass (the keyboard): draws `build` on top of what is there. Once per GPU frame.
+    void overlayTV(const std::function<void()>& build);
+
     // Draws two independent UI frames: one to the TV and one to the GamePad.
     // This is used by the music visualizer so the TV can show the visualizer
     // while the GamePad keeps the normal Now Playing controls, and by the
@@ -63,6 +68,7 @@ public:
 private:
     bool ready_ = false;
     bool crt_ = false;
+    bool overlap_ = true;
     uint64_t lastTime_ = 0;
 };
 

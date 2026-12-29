@@ -90,6 +90,11 @@ static const float NP_QUEUE_Y = NP_VOLUME_Y + NP_VOLUME_H + 24.0f;
 static const int ROW_IMAGE_MAX_W = 96;
 static const int ROW_IMAGE_MAX_H = 90;
 static const int NP_IMAGE_MAX = 510;
+// Cover Flow: the middle case is ~290 px tall on the 720p canvas (a poster ~190 px wide, a square album ~285 px), so
+// on the 1080p TV buffer a poster wants ~290x435 pixels and an album ~430x430. One request size for every cover in
+// the row, so a cover keeps its texture while the row scrolls.
+static const int COVER_IMAGE_MAX_W = 440;
+static const int COVER_IMAGE_MAX_H = 510;
 
 // Login screen: branding on the left, a column of fields and buttons on
 // the right.
@@ -118,8 +123,12 @@ inline Fit fitInside(float boxX, float boxY, float boxW, float boxH, float aspec
     return f;
 }
 
+// Room taken from the bottom of the lists by the mini player bar (0 = not shown). Set once per frame by the app, read by the
+// drawing, the floating buttons and the touch tests, so they always agree (see miniplayer_core.h).
+inline float& bottomReserve() { static float v = 0.0f; return v; }
+
 inline int visibleRows() {
-    return (int)((LIST_BOTTOM - LIST_TOP + ROW_GAP) / (ROW_H + ROW_GAP));
+    return (int)((LIST_BOTTOM - bottomReserve() - LIST_TOP + ROW_GAP) / (ROW_H + ROW_GAP));
 }
 
 // Row `slot` of the visible list window (0 = top row on screen).
@@ -214,18 +223,19 @@ inline Rect fabRect(int index, int count) {
     r.w = FAB;
     r.h = FAB;
     r.x = SCREEN_W - FAB_RIGHT - FAB - (count - 1 - index) * (FAB + FAB_GAP);
-    r.y = LIST_BOTTOM - FAB - 4.0f;
+    r.y = LIST_BOTTOM - bottomReserve() - FAB - 4.0f;
     return r;
 }
 // The rows' right edge moves left by this much while `count` floating buttons are shown.
 inline float fabInset(int count) { return count <= 0 ? 0.0f : 68.0f + (count - 1) * (FAB + FAB_GAP); }
 
 // The little "+" on a song row (touch: add this song to a playlist). Right end of the row.
-inline Rect rowAddButton(const Rect& row) {
+static const float ROW_WAVE_SLOT = 44.0f; // the playing song's waveform, at the far right of its row
+inline Rect rowAddButton(const Rect& row, bool playing = false) {
     Rect r;
     r.w = 38.0f;
     r.h = 38.0f;
-    r.x = row.right() - 14.0f - r.w;
+    r.x = row.right() - 14.0f - r.w - (playing ? ROW_WAVE_SLOT : 0.0f);
     r.y = row.y + (row.h - r.h) * 0.5f;
     return r;
 }

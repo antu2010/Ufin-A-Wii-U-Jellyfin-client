@@ -7,7 +7,7 @@
 
 namespace ufin {
 
-constexpr const char* kVersion = "1.3.5";
+constexpr const char* kVersion = "1.4.0";
 
 // Where releases are published (the startup update check asks GitHub for the
 // latest one) and where people can read about / download them.

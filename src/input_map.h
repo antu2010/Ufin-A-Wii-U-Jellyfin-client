@@ -18,6 +18,7 @@ static const uint32_t STICK_R_LEFT = 0x04000000, STICK_R_RIGHT = 0x02000000;
 static const uint32_t STICK_R_UP = 0x01000000, STICK_R_DOWN = 0x00800000;
 static const uint32_t STICK_L_LEFT = 0x40000000, STICK_L_RIGHT = 0x20000000;
 static const uint32_t STICK_L_UP = 0x10000000, STICK_L_DOWN = 0x08000000;
+static const uint32_t STICK_R_CLICK = 0x00020000; // pressing the right stick in (GamePad, Pro Controller)
 
 // "Add the selected song to a playlist" while browsing: the right stick pushed up (GamePad, Pro Controller,
 // Classic Controller) or 1 and 2 pressed together (Wii Remote, with or without a Nunchuk). Nothing else in the
@@ -52,6 +53,7 @@ static const uint32_t RIGHT = 0x00008000;
 static const uint32_t STICK_L_UP = 0x00200000, STICK_L_DOWN = 0x00100000, STICK_L_LEFT = 0x00040000;
 static const uint32_t STICK_L_RIGHT = 0x00080000, STICK_R_UP = 0x02000000, STICK_R_DOWN = 0x01000000;
 static const uint32_t STICK_R_LEFT = 0x00400000, STICK_R_RIGHT = 0x00800000;
+static const uint32_t STICK_R_CLICK = 0x00010000;
 }
 
 struct BitMap {
@@ -133,6 +135,59 @@ private:
     uint32_t since_ = 0;
 };
 
+// The Wii Remote's hand cursor: when it shows, and when A is a click where it points (like a finger on the touch
+// screen) and when it is the ordinary A button. It shows once the remote is moved while pointing at the screen, and
+// goes away when the d-pad is used or the remote points elsewhere, so button-only use is as it was.
+class PointerFilter {
+public:
+    static const uint32_t LOST_MS = 600; // the sensor bar drops out for a moment now and then: the hand stays
+
+    // valid: the remote sees the sensor bar. x, y: where it points (1280x720). aTrigger / aHold: its A button.
+    // dpad: any d-pad press this read.
+    void step(bool valid, float x, float y, bool aTrigger, bool aHold, bool dpad, uint32_t nowMs) {
+        if (pressing_ && !aHold) pressing_ = false;
+        if (valid) {
+            validAt_ = nowMs;
+            if (!anchored_) { anchored_ = true; anchorX_ = x; anchorY_ = y; x_ = x; y_ = y; }
+            const float ax = x - anchorX_, ay = y - anchorY_;
+            const float need = dismissed_ ? 90.0f : 14.0f; // (after the d-pad it takes a real movement to come back)
+            if (ax * ax + ay * ay > need * need) {
+                anchorX_ = x; anchorY_ = y;
+                visible_ = true;
+                dismissed_ = false;
+            }
+            // While A is held the hand stays where it clicked, so a shaky click is not taken for a drag; a real
+            // movement lets go of it. Otherwise: steadied when moving a little, immediate when moving a lot.
+            const float px = x - pressX_, py = y - pressY_;
+            if (pressing_ && !dragging_ && px * px + py * py > 40.0f * 40.0f) dragging_ = true;
+            if (!pressing_ || dragging_) {
+                const float dx = x - x_, dy = y - y_;
+                const float k = dx * dx + dy * dy > 60.0f * 60.0f ? 1.0f : 0.4f;
+                x_ += dx * k; y_ += dy * k;
+            }
+        } else if (anchored_ && nowMs - validAt_ > LOST_MS) {
+            visible_ = false;
+            anchored_ = false;
+            pressing_ = false;
+        }
+        if (dpad) { visible_ = false; dismissed_ = true; pressing_ = false; anchorX_ = x_; anchorY_ = y_; }
+        if (visible_ && aTrigger) { // only a new press: a held A from before is not a click
+            pressing_ = true;
+            dragging_ = false;
+            pressX_ = x_; pressY_ = y_;
+        }
+    }
+    bool visible() const { return visible_; }
+    bool pressing() const { return pressing_; }
+    float x() const { return x_; }
+    float y() const { return y_; }
+
+private:
+    bool visible_ = false, pressing_ = false, dragging_ = false, dismissed_ = false, anchored_ = false;
+    float x_ = 0, y_ = 0, anchorX_ = 0, anchorY_ = 0, pressX_ = 0, pressY_ = 0;
+    uint32_t validAt_ = 0;
+};
+
 // Nunchuk: stick moves like the left stick; C and Z are L and R (page up
 // / down in lists, previous / next track in music).
 inline uint32_t fromNunchuk(uint32_t b) {
@@ -170,6 +225,7 @@ inline uint32_t fromPro(uint32_t b) {
         {pro::STICK_L_LEFT, STICK_L_LEFT}, {pro::STICK_L_RIGHT, STICK_L_RIGHT},
         {pro::STICK_R_UP, STICK_R_UP}, {pro::STICK_R_DOWN, STICK_R_DOWN},
         {pro::STICK_R_LEFT, STICK_R_LEFT}, {pro::STICK_R_RIGHT, STICK_R_RIGHT},
+        {pro::STICK_R_CLICK, STICK_R_CLICK},
     };
     return mapBits(b, t);
 }

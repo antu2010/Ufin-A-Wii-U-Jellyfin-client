@@ -26,6 +26,7 @@
 #include <cstdint>
 #include <deque>
 #include <cstdio>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -35,6 +36,7 @@
 #include "config.h"
 #include "version.h"
 #include "update_check.h"
+#include "audiobridge_fetch.h"
 #include "https_client.h"
 #include "net_conn.h"
 #include "tls_conn.h"
@@ -54,6 +56,7 @@
 #include "syncplay.h"
 #include "syncplay_net.h"
 #include "play_queue.h"
+#include "plugin_toggle.h"
 #include "user_queue.h"
 #include "playback_logic.h"
 #include "seek.h"
@@ -65,7 +68,9 @@
 #include "media/player.h"
 #include "media/audio_visualizer.h"
 #include "media/video_output.h"
+#include "christmas_logic.h"
 #include "ui/app_ui.h"
+#include "ui/coverflow_core.h"
 #include "ui/gfx.h"
 #include "ui/gpu_image.h"
 #include "ui/keyboard.h"
@@ -83,6 +88,10 @@ struct Frame {
     std::string backdropItemId, backdropTag; // the opened item's own backdrop: the fallback behind its page
     std::vector<JellyfinItem> items;
     int selected = 0;
+    // Cover Flow: an opened album is pushed at once, so its sleeve starts turning, and its tracks are fetched a moment later
+    // (see App::servicePendingLoad) instead of behind an "Opening" card. pendingFrames counts frames since it was pushed.
+    bool pendingLoad = false;
+    int pendingFrames = 0;
 
     // Library views, sorting and paging (library_logic.h). An Items frame is "queried": loaded a page at a time
     // through JellyfinClient::queryItems, in the order `sort` asks for, so the whole result is sorted, not just
@@ -172,6 +181,9 @@ static bool procRunningTracked() {
 static uint32_t g_dpadHeld = 0;
 static bool g_touchHeld = false;
 static float g_touchHeldX = 0, g_touchHeldY = 0;
+static bool g_volumeRepeat = false;  // the volume flyout is open: the right stick repeats while held
+static bool g_touchReleased = false; // the finger that was down last frame is up now (Cover Flow: a tap is told from a drag on release)
+static bool g_flowRepeat = false;    // Cover Flow is showing: left / right repeat like up / down, to scroll a long row
 
 static ImageCache* g_images = nullptr;
 static const JellyfinClient* g_imageClient = nullptr;
@@ -185,12 +197,50 @@ static const JellyfinClient* g_imageClient = nullptr;
 static ImageCache* g_backdrops = nullptr;
 static const int BACKDROP_W = 1920, BACKDROP_H = 1080;
 
+// What is behind the UI: a Jellyfin backdrop, or (Settings > Album art background) the playing song's cover, heavily
+// blurred. One tracker for the menus and the player, so it cross-fades between them and back to the normal background.
+static BackdropTracker g_backdropTracker;
+static const char ART_PREFIX[] = "art:";  // a wanted path for the blurred cover (the rest is the picture's path)
+static const int ART_BLUR_SIDE = 48;      // blurred this small, then stretched over the screen: very soft, and cheap
+
+static std::string artBackdropFor(const JellyfinItem& item) {
+    if (!g_imageClient || item.imageTag.empty()) return std::string();
+    return ART_PREFIX + g_imageClient->buildImagePath(item.imageItemId, item.imageTag, 96, 96);
+}
+
+static ui::Texture backdropTexture(const std::string& path, float* aspect) {
+    if (path.empty()) return 0;
+    const size_t n = sizeof(ART_PREFIX) - 1;
+    if (path.compare(0, n, ART_PREFIX) == 0) return g_images ? g_images->getBlurred(path.substr(n), ART_BLUR_SIDE, aspect) : 0;
+    return g_backdrops ? g_backdrops->get(path, BACKDROP_W, BACKDROP_H, aspect) : 0;
+}
+
+// Every frame, before drawing: loads what is wanted ("" = nothing) and hands the fading layers to the UI.
+static void showBackdrop(const std::string& wanted) {
+    const double now = (double)OSTicksToMilliseconds(OSGetTime()) / 1000.0;
+    float curAspect = 0.0f, prevAspect = 0.0f;
+    const bool ready = backdropTexture(g_backdropTracker.curPath(), &curAspect) != 0;
+    g_backdropTracker.update(wanted, ready, now);
+    // Asking every frame keeps both pictures alive in the cache while they cross-fade.
+    const ui::Texture cur = backdropTexture(g_backdropTracker.curPath(), &curAspect);
+    const ui::Texture prev = backdropTexture(g_backdropTracker.prevPath(), &prevAspect);
+    ui::setScreenBackdrop(prev, prevAspect, cur, curAspect, cur ? g_backdropTracker.curAlpha() : 0.0f);
+}
+
 // Texture for an item's artwork at up to maxW x maxH, 0 if it has none
 // or it's still loading.
 static ui::Texture artFor(const JellyfinItem& item, int maxW, int maxH, float* aspect) {
     if (!g_images || !g_imageClient || item.imageTag.empty()) return 0;
     return g_images->get(g_imageClient->buildImagePath(item.imageItemId, item.imageTag, maxW, maxH), maxW, maxH,
                          aspect);
+}
+
+// The artwork blurred (Cover Flow: the back of the opened album sleeve). The image cache computes it once, on its worker
+// thread, from a small copy of the picture, and keeps it like any other texture: this is a lookup every frame after that.
+static ui::Texture artBlurFor(const JellyfinItem& item, int size, float* aspect) {
+    if (!g_images || !g_imageClient || item.imageTag.empty()) return 0;
+    const int fetchSide = size + size / 2; // (a little more than is kept: the cache shrinks it to `size` with a box filter)
+    return g_images->getBlurred(g_imageClient->buildImagePath(item.imageItemId, item.imageTag, fetchSide, fetchSide), size, aspect);
 }
 
 // Artwork-reactive accent (Settings > Customization, Material 3 Expressive only). Called every frame a player
@@ -364,7 +414,8 @@ struct RepeatState {
 static uint32_t withRepeat(const input::State& vpad, RepeatState& rs) {
     uint32_t fired = vpad.trigger;
     OSTime now = OSGetTime();
-    const uint32_t repeatable = BTN_UP | BTN_DOWN;
+    const uint32_t repeatable = BTN_UP | BTN_DOWN | (g_flowRepeat ? (BTN_LEFT | BTN_RIGHT) : 0u) |
+                                (g_volumeRepeat ? (VPAD_STICK_R_EMULATION_UP | VPAD_STICK_R_EMULATION_DOWN) : 0u);
 
     if (vpad.trigger & repeatable) {
         rs.button = vpad.trigger & repeatable;
@@ -834,6 +885,64 @@ static SyncHub g_sync;
 // Skips are collected for a moment before seeking, so pressing Right
 // three times makes one +90 s restart of the transcode, not three. The
 // HUD shows the pending skip while it's being collected.
+// ---- Music in the menus (the mini player) -------------------------------------------------------------------------------------
+// A song picked in the menus plays in them. The player loop is the same blocking one as ever (Player::play, inside playQueue), but
+// while the session is "minimized" its idle callback runs the menus' own frame (menuFrame: the main loop's body) instead of drawing
+// Now Playing, and PlaybackControl takes its commands from the menus (below) instead of reading the pad. Everything stays on the
+// main thread: no new thread, and the audio device is opened and closed where it always was. The full Now Playing screen is the same
+// player "maximized"; B on it goes back to the menus and the music plays on. Stopping: the bar's stop button, or B on a top-level
+// list. Picking another song swaps its queue in (replacement); picking a video stops the music first (deferred).
+struct MiniSession {
+    bool active = false;              // a music queue is playing (the player is running, inside App::startMusic)
+    bool enabled = false;             // this session may show in the menus (Settings > Mini player, and a menu frame exists)
+    bool minimized = true;            // true: the bar in the menus; false: the full Now Playing screen
+    std::function<void()> menuFrame;  // one frame of the app (set by main())
+    // commands from the menus, taken by PlaybackControl::pollMinimized
+    bool cmdTogglePause = false;
+    bool cmdStop = false;
+    int cmdStep = 0;                  // +1 next track, -1 previous
+    double cmdSeek = -1.0;            // seek to this many seconds (-1 = none)
+    std::unique_ptr<PlayQueue> replacement; // a queue to swap in under the player
+    bool hasDeferred = false;         // something to open once the music has stopped (a video picked while it played)
+    JellyfinItem deferred;
+    // what the bar shows (set every frame by the playing track)
+    std::string title, subtitle, status;
+    ui::Texture art = 0;
+    float artAspect = 0.0f;
+    double position = 0.0, duration = 0.0;
+    bool paused = false;
+    int pressedButton = -1;           // a miniplayer::Button drawn pressed for a few frames after a touch
+    int pressedFrames = 0;
+    uint32_t pressCount = 0;          // goes up with every press (the button's animation)
+    std::string itemId;               // the song playing
+    std::string albumId;              // and its album (Cover Flow spins that record)
+    std::string artBackdrop;          // and its cover, as a backdrop path (Album art background)
+    float levels[ui::miniplayer::WAVE_BARS] = {}; // its waveform
+    bool volumeOpen = false, volumeDrag = false;  // the volume flyout, and a finger on its slider
+
+    bool menuUsable() const { return active && enabled && minimized && menuFrame != nullptr; }
+};
+static MiniSession g_mini;
+
+// Fills what the bar shows and draws one menu frame with it. (Called from the player's callbacks while the music is in the menus.)
+static void miniShow(const JellyfinItem& picked, const std::string& title, double position, double duration, bool paused,
+                     const std::string& status) {
+    g_mini.itemId = picked.id;
+    g_mini.albumId = picked.albumId;
+    g_mini.artBackdrop = artBackdropFor(picked);
+    if (!status.empty()) std::fill(std::begin(g_mini.levels), std::end(g_mini.levels), 0.0f); // (loading)
+    g_mini.title = title;
+    g_mini.subtitle = picked.seriesName.empty() ? std::string("Audio") : picked.seriesName;
+    g_mini.status = status;
+    g_mini.position = position;
+    g_mini.duration = duration;
+    g_mini.paused = paused;
+    float aspect = 0.0f;
+    g_mini.art = artFor(picked, 96, 96, &aspect);
+    g_mini.artAspect = aspect;
+    if (g_mini.menuFrame) g_mini.menuFrame();
+}
+
 struct PlaybackControl {
     static const int SKIP_BACK_SECONDS = 10;
     static const int SKIP_FORWARD_SECONDS = 30;
@@ -1173,9 +1282,25 @@ struct PlaybackControl {
         return syncTranslate(pollLocal());
     }
 
+    // Music in the menus: the menus own the pad and the screen. The commands they gave (the bar's buttons, the R stick) are carried out here.
+    PlayerCommand pollMinimized() {
+        lastInteraction = OSGetTime();
+        if (g_mini.cmdStop) { g_mini.cmdStop = false; trackStep = 0; return PlayerCommand::stop(); }
+        if (g_mini.cmdStep != 0) { trackStep = g_mini.cmdStep; g_mini.cmdStep = 0; return PlayerCommand::stop(); }
+        if (g_mini.cmdSeek >= 0.0) { const double to = g_mini.cmdSeek; g_mini.cmdSeek = -1.0; return PlayerCommand::seekTo(to); }
+        if (g_mini.cmdTogglePause) { g_mini.cmdTogglePause = false; return PlayerCommand::togglePause(); }
+        if (player && (float)player->volume() != g_playbackVolume) { // the bar's volume flyout
+            volume = g_playbackVolume;
+            return PlayerCommand::setVolume(volume);
+        }
+        return PlayerCommand::none();
+    }
+
     PlayerCommand pollLocal() {
         if (!procRunningTracked()) return PlayerCommand::stop();
-        const input::State in = input::read();
+        if (!isVideo && !syncMode && g_mini.menuUsable()) return pollMinimized();
+        // (the hand only where there are buttons to point at: not on the video picture's own HUD)
+        const input::State in = input::read(!isVideo || tvOnlyMode);
         const uint32_t t = in.trigger;
         if (t) lastInteraction = OSGetTime();
 
@@ -1219,7 +1344,12 @@ struct PlaybackControl {
             if ((t & BTN_UP) || (onButton && !queueTapLatch)) { g_qui.openFlyout(); queueTapLatch = onButton; return PlayerCommand::none(); }
             queueTapLatch = onButton;
         }
-        if (t & VPAD_BUTTON_B) return PlayerCommand::stop();
+        if (t & VPAD_BUTTON_B) {
+            // B on the full music player goes back to the menus (the bar); the music plays on. Stopping is the bar's stop button
+            // or B on a top-level list. (With the mini player off, or for a video, B stops as it always did.)
+            if (!isVideo && !syncMode && g_mini.active && g_mini.enabled && g_mini.menuFrame) { g_mini.minimized = true; return PlayerCommand::none(); }
+            return PlayerCommand::stop();
+        }
         if (isVideo) {
             if (t & VPAD_BUTTON_MINUS) setGamepadScreen(!gamepadOff);
             // + toggles TV-only mode: seekable video only (movies and
@@ -1605,10 +1735,14 @@ static PlayResult playItem(JellyfinClient& client, const UfinConfig& cfg, const 
     PlaybackIds ids;
     VideoInfo info; // tracks, for the Audio & subtitles panel
 
-    showBusy(isLive ? "Tuning" : "Loading",
-             {title, "",
-              isLive ? "Asking the server to tune the channel and start the transcode."
-                     : "Waiting for the server to start streaming."});
+    if (isAudio && g_mini.menuUsable()) {
+        miniShow(picked, title, 0.0, 0.0, false, "Loading..."); // music in the menus: no card over them, the bar says it is loading
+    } else {
+        showBusy(isLive ? "Tuning" : "Loading",
+                 {title, "",
+                  isLive ? "Asking the server to tune the channel and start the transcode."
+                         : "Waiting for the server to start streaming."});
+    }
 
     if (isLive) {
         // Live TV needs the tuner opened first; the stream endpoint then
@@ -1706,6 +1840,12 @@ static PlayResult playItem(JellyfinClient& client, const UfinConfig& cfg, const 
     playOptions.onBuffering = [&](double buffered, double target) {
         char line[64];
         snprintf(line, sizeof(line), "Buffering... %.0f / %.0fs", buffered, target);
+        if (isAudio && g_mini.menuUsable()) {
+            char status[48];
+            snprintf(status, sizeof(status), "Buffering %.0f / %.0f s", buffered, target);
+            miniShow(picked, title, 0.0, 0.0, false, status);
+            return;
+        }
         showBusy(isLive ? "Tuning" : "Loading", {title, "", line});
     };
 
@@ -1779,6 +1919,7 @@ static PlayResult playItem(JellyfinClient& client, const UfinConfig& cfg, const 
                 tvBuild = [have, target] { ui::drawBufferingIndicator(have, target); };
                 if (control.pendingDelta == 0.0) np.subtitle = "Buffering...";
             }
+            if (input::pointer().shown) tvBuild = [&] { ui::drawNowPlaying(np); }; // pointing: the buttons on the TV too
             ui::gfx().frameTvDrc(tvBuild, [&] { ui::drawNowPlaying(np); }, drawVideo);
             // Same reason as the music visualizer's frameTvDrc call above:
             // bypasses drawFrame(), so pump the image cache by hand or the
@@ -1833,12 +1974,35 @@ static PlayResult playItem(JellyfinClient& client, const UfinConfig& cfg, const 
 
     // Audio: Now Playing, redrawn every frame by the player loop.
     playOptions.onIdleFrame = [&]() {
+        if (g_mini.menuUsable()) {
+            // Music in the menus: the menus draw this frame (with the bar), the player only says where it is.
+            updateArtworkTheme(picked);
+            const OSTime tick = OSGetTime();
+            const double dt = OSTicksToMilliseconds(tick - lastIdleFrameTime) / 1000.0;
+            lastIdleFrameTime = tick;
+            int16_t pcm[1024];
+            const int n = player.isPaused() ? 0 : player.fetchVisualizerSamples(pcm, 1024, &visualizerSeq);
+            // (the samples are after the volume: undo it, so a quiet song still moves the bars; muted stays flat)
+            const float vol = (float)player.volume();
+            if (vol > 0.02f && vol < 1.0f)
+                for (int i = 0; i < n; i++) pcm[i] = (int16_t)std::max(-32768.0f, std::min(32767.0f, pcm[i] / vol));
+            visualizer.update(n > 0 ? pcm : nullptr, n, player.visualizerSampleRate(), dt);
+            static const int edges[ui::miniplayer::WAVE_BARS + 1] = {0, 2, 4, 7, 9, media::AudioVisualizer::BANDS};
+            float raw[ui::miniplayer::WAVE_BARS];
+            for (int b = 0; b < ui::miniplayer::WAVE_BARS; b++)
+                raw[b] = *std::max_element(visualizer.levels() + edges[b], visualizer.levels() + edges[b + 1]);
+            static ui::miniplayer::WaveShaper shaper;
+            shaper.step(raw, (float)dt, g_mini.levels);
+            miniShow(picked, title, player.positionSeconds(), durationSeconds, player.isPaused(), "");
+            return;
+        }
+        if (cfg.artBackground) showBackdrop(artBackdropFor(picked)); // the full player's background too
         updateArtworkTheme(picked);
         OSTime now = OSGetTime();
         double dt = OSTicksToMilliseconds(now - lastIdleFrameTime) / 1000.0;
         lastIdleFrameTime = now;
 
-        if (control.visualizerOn) {
+        if (control.visualizerOn && !input::pointer().shown) { // (pointing: the player, to click on)
             // Analysis runs here, on the same thread as this callback
             // (the render loop), never on the audio/decode thread --
             // see AudioVisualizer's own comment for why that's safe to
@@ -1892,7 +2056,7 @@ static PlayResult playItem(JellyfinClient& client, const UfinConfig& cfg, const 
             if (queue) { np.hints.push_back({"X", "Shuffle"}); np.hints.push_back({"Y", "Repeat"}); np.hints.push_back({"Up", "Queue"}); }
             np.hints.push_back({"-", "Visualizer"});
             if (control.hasLyrics()) np.hints.push_back({"+", "Lyrics"});
-            np.hints.push_back({"B", "Stop"});
+            np.hints.push_back({"B", g_mini.enabled ? "Menu" : "Stop"});
             syncHints(control, np.hints);
             if (g_qui.flyoutOpen) np.hints = QueueUi::flyoutHints();
             if (g_qui.browserOpen) np.hints.clear();
@@ -1941,7 +2105,7 @@ static PlayResult playItem(JellyfinClient& client, const UfinConfig& cfg, const 
         if (queue) { np.hints.push_back({"X", "Shuffle"}); np.hints.push_back({"Y", "Repeat"}); np.hints.push_back({"Up", "Queue"}); }
         np.hints.push_back({"-", "Visualizer"});
         if (control.hasLyrics()) np.hints.push_back({"+", "Lyrics"});
-        np.hints.push_back({"B", "Stop"});
+        np.hints.push_back({"B", g_mini.enabled ? "Menu" : "Stop"});
         syncHints(control, np.hints);
         if (g_qui.flyoutOpen) np.hints = QueueUi::flyoutHints();
         if (g_qui.browserOpen) np.hints.clear();
@@ -2073,6 +2237,16 @@ static PlayResult playQueueLoop(JellyfinClient& client, const UfinConfig& cfg, P
         else if (const JellyfinItem* next = queue.peekNext()) info.nextText = "Next: " + itemDisplayName(*next);
 
         PlayResult result = playItem(client, cfg, playing, errorMessage, &info);
+        if (g_mini.replacement) {
+            // A song was picked in the menus while this one played: its queue takes over, from its first track.
+            queue = *g_mini.replacement;
+            g_mini.replacement.reset();
+            if (queue.empty()) return PlayResult::Stopped;
+            playing = queue.current();
+            onQueued = false;
+            errorMessage.clear();
+            continue;
+        }
         if (result == PlayResult::Error) return result; // (a failed Up Next entry was already taken off the list)
 
         JellyfinItem out;
@@ -2275,7 +2449,7 @@ static bool confirmCard(const std::string& title, const std::vector<std::string>
     m.hints = {{"A", yesLabel}, {"B", "Cancel"}, {"Up Down", "Scroll"}};
     RepeatState rs;
     while (WHBProcIsRunning()) {
-        const input::State in = input::read();
+        const input::State in = input::read(false); // (A / B only)
         const uint32_t p = withRepeat(in, rs);
         if (p & VPAD_BUTTON_A) return true;
         if (p & VPAD_BUTTON_B) return false;
@@ -2324,6 +2498,77 @@ static void checkForUpdatesNow() {
     showCardUntilDismissed(card.title, card.lines, card.isError);
 }
 
+// --- the AudioBridge download (Settings > Background Music), on its own thread like the update check ---
+struct BridgeWorker {
+    OSThread thread;
+    alignas(16) uint8_t stack[192 * 1024];
+    std::atomic<int> state{0}; // 0 idle, 1 running, 2 finished
+    std::atomic<bool> cancel{false};
+    bool ok = false;
+    std::string module, tag, error;
+};
+static BridgeWorker g_bridge;
+
+static int bridgeWorkerMain(int, const char**) {
+    bridge::Fetch fetch = [](const std::string& host, const std::string& path, const std::string& headers,
+                             std::string& body, std::string& error) {
+        https::Options options;
+        options.timeoutSeconds = 30;
+        options.cancelled = [] { return g_bridge.cancel.load(); };
+        const https::Response r = https::get(host, path, headers, options);
+        if (!r.ok || r.status != 200) {
+            error = !r.ok ? r.error : "GitHub answered " + std::to_string(r.status);
+            return false;
+        }
+        body = r.body;
+        return true;
+    };
+    g_bridge.ok = bridge::download(fetch, g_bridge.module, g_bridge.tag, g_bridge.error);
+    OSReport("Ufin: AudioBridge download: %s\n", g_bridge.ok ? g_bridge.tag.c_str() : g_bridge.error.c_str());
+    g_bridge.state = 2;
+    return 0;
+}
+
+// Downloads the latest module and puts it on the SD card. B cancels (nothing is written then).
+static bool updateAudioBridge(std::string& tag, std::string& error) {
+    int result = 0;
+    if (g_bridge.state.load() == 2) { OSJoinThread(&g_bridge.thread, &result); g_bridge.state = 0; }
+    if (g_bridge.state.load() != 0) { error = "the cancelled download is still stopping; try again in a moment"; return false; }
+    g_bridge.cancel = false;
+    g_bridge.state = 1;
+    if (!OSCreateThread(&g_bridge.thread, bridgeWorkerMain, 0, nullptr, g_bridge.stack + sizeof(g_bridge.stack),
+                        (uint32_t)sizeof(g_bridge.stack), 20, OS_THREAD_ATTRIB_AFFINITY_ANY)) {
+        g_bridge.state = 0;
+        error = "could not start the download";
+        return false;
+    }
+    OSResumeThread(&g_bridge.thread);
+    ui::MessageModel busy;
+    busy.title = "Downloading AudioBridge";
+    busy.lines = {"Getting the latest version from GitHub (B to cancel)."};
+    busy.hints = {{"B", "Cancel"}};
+    busy.busy = true;
+    RepeatState rs;
+    while (WHBProcIsRunning()) {
+        const input::State in = input::read();
+        if (withRepeat(in, rs) & VPAD_BUTTON_B) break;
+        if (g_bridge.state.load() == 2) {
+            OSJoinThread(&g_bridge.thread, &result);
+            g_bridge.state = 0;
+            tag = g_bridge.tag;
+            error = g_bridge.error;
+            const bool ok = g_bridge.ok && bridge::install(g_bridge.module, g_bridge.tag, plugintoggle::kModulesDir,
+                                                           bridge::kWorkDir, error);
+            std::string().swap(g_bridge.module);
+            return ok;
+        }
+        drawFrame([&] { ui::drawMessage(busy); });
+    }
+    g_bridge.cancel = true;
+    error = "cancelled";
+    return false;
+}
+
 enum class Section { Home, LiveTv, Search, UpNext, SyncPlay, Settings, Help };
 enum class Mode { SignIn, QuickConnect, Browse, Profiles }; // Profiles = "Who's watching?"
 
@@ -2360,6 +2605,7 @@ struct App {
     int aboutTaps = 0; // seven unlock the Rainbow accent
     std::string toast;
     OSTime toastAt = 0;
+    double toastSeconds = 2.5; // how long this one stays
 
     // "Who's watching?": one picture per saved profile (cfg.profiles) plus an "Add profile" tile.
     mutable std::vector<ui::Bounce> bounces; // one per tile; only the cursor's tile bounces
@@ -2372,12 +2618,112 @@ struct App {
 
     explicit App(JellyfinClient& c) : client(c) {}
 
-    void say(const std::string& text) {
+    void say(const std::string& text, double seconds = 2.5) {
         toast = text;
         toastAt = OSGetTime();
+        toastSeconds = seconds;
     }
 
-    bool toastActive() const { return !toast.empty() && secondsSince(toastAt) < 2.5; }
+    bool toastActive() const { return !toast.empty() && secondsSince(toastAt) < toastSeconds; }
+
+    // --- the Ufin Background Music plugin (plugin_toggle.h, audiobridge_fetch.h) ---
+    plugintoggle::Status bgmStatus;  // what is on the SD card (read at start-up and after each change)
+    bool bgmNeedsRestart = false;    // changed since the console started: Aroma reads plugins only then
+    bool bridgePresent = false;
+    std::string bridgeTag;           // the AudioBridge release Ufin installed ("" = not by Ufin)
+    std::string bgmOthersOn;         // other AudioBridge plugins that are switched on
+
+    void refreshBgm() {
+        bgmStatus = plugintoggle::status(plugintoggle::kPluginsDir);
+        bridgePresent = plugintoggle::isFile(std::string(plugintoggle::kModulesDir) + "/" + plugintoggle::kAudioBridge);
+        bridgeTag = bridge::installedTag(bridge::kWorkDir);
+        bgmOthersOn.clear();
+        for (const plugintoggle::Other& o : plugintoggle::kOthers)
+            if (plugintoggle::isFile(std::string(plugintoggle::kPluginsDir) + "/" + o.file))
+                bgmOthersOn += (bgmOthersOn.empty() ? "" : ", ") + std::string(o.name);
+    }
+
+    void checkBgmPlugin() {
+        const plugintoggle::Startup s = plugintoggle::checkAtStartup(plugintoggle::kPluginsDir);
+        refreshBgm();
+        if (s == plugintoggle::Startup::Nothing) return;
+        bgmNeedsRestart = true;
+        say(s == plugintoggle::Startup::SwitchedOff ? "Background music plugin turned off: another audio plugin is on. Restart your console"
+                                                    : "Background music plugin updated. Restart your console",
+            8.0);
+    }
+
+    static std::vector<std::string> bridgeWarning() {
+        return {"Ufin will download the latest AudioBridge module from GitHub and replace the one on your SD card.",
+                "",
+                "AudioBridge is still EXPERIMENTAL and might cause problems with other homebrew apps."};
+    }
+
+    static std::vector<std::string> bgmExplanation() {
+        std::vector<std::string> lines = {
+            "Background music plays your Jellyfin music while you are in a game.",
+            "",
+            "Turning it on switches OFF every other plugin that uses AudioBridge (DiiscordU Voice, SD Background Music, the AudioBridge tests): there is not enough plugin memory for both. They stay off if you turn this off again.",
+            ""};
+        const std::vector<std::string> warning = bridgeWarning();
+        lines.insert(lines.end(), warning.begin(), warning.end());
+        lines.push_back("");
+        lines.push_back("Changes apply after you turn the console off and on.");
+        return lines;
+    }
+
+    void toggleBgmPlugin() {
+        refreshBgm();
+        if (!bgmStatus.installed) {
+            showCardUntilDismissed("Plugin not found", {"ufin_background_music.wps.disabled is not in sd:/wiiu/environments/aroma/plugins. Reinstall Ufin's full release ZIP."}, true);
+            return;
+        }
+        if (bgmStatus.enabled) {
+            const plugintoggle::Change c = plugintoggle::disable(plugintoggle::kPluginsDir);
+            refreshBgm();
+            if (c.result != plugintoggle::Result::Ok) {
+                showCardUntilDismissed("Still on", {"Could not rename " + c.failedFile + ". Is the SD card locked?"}, true);
+                return;
+            }
+            bgmNeedsRestart = true;
+            showCardUntilDismissed("Background music off", {"Turn the console off and on to apply it."}, false);
+            return;
+        }
+        if (!confirmCard("Turn on background music?", bgmExplanation(), "Download and turn on", false)) return;
+        std::string tag, error;
+        if (!updateAudioBridge(tag, error)) {
+            refreshBgm();
+            if (error != "cancelled") showCardUntilDismissed("Not turned on", {"AudioBridge could not be installed: " + error + ".", "", "No plugin was changed."}, true);
+            return;
+        }
+        const plugintoggle::Change c = plugintoggle::enable(plugintoggle::kPluginsDir, plugintoggle::kModulesDir);
+        refreshBgm();
+        bgmNeedsRestart = true;
+        if (c.result != plugintoggle::Result::Ok) {
+            showCardUntilDismissed("Not turned on", {"AudioBridge " + tag + " was installed, but " + c.failedFile + " could not be renamed. Is the SD card locked?"}, true);
+            return;
+        }
+        std::string off;
+        for (const std::string& n : c.turnedOff) off += (off.empty() ? "" : ", ") + n;
+        std::vector<std::string> lines = {"AudioBridge " + tag + " is installed."};
+        if (!off.empty()) lines.push_back("Turned off: " + off + ".");
+        lines.push_back("");
+        lines.push_back("Turn the console off and on to start it.");
+        showCardUntilDismissed("Background music on", lines, false);
+    }
+
+    void updateBridgeFromSettings() {
+        if (!confirmCard("Update AudioBridge?", bridgeWarning(), "Download", false)) return;
+        std::string tag, error;
+        const bool ok = updateAudioBridge(tag, error);
+        refreshBgm();
+        if (ok) {
+            bgmNeedsRestart = true;
+            showCardUntilDismissed("AudioBridge installed", {"Version " + tag + ". Turn the console off and on to use it."}, false);
+        } else if (error != "cancelled") {
+            showCardUntilDismissed("AudioBridge not changed", {error + "."}, true);
+        }
+    }
 
     void saveConfig() {
         cfg.usageSeconds = g_usage.totalSeconds(monotonicSeconds()); // every save carries the latest total
@@ -2456,6 +2802,7 @@ struct App {
 
     void showSignIn(const std::string& message = "", bool isError = false) {
         stopMusic();
+        stopMusicSession();
         mode = Mode::SignIn;
         loggedIn = false;
         loginServer = serverText(cfg.host, cfg.port);
@@ -2522,6 +2869,7 @@ struct App {
     bool isAddTile(int i) const { return i >= (int)cfg.profiles.size(); }
 
     void showProfiles(bool fromApp) {
+        stopMusicSession();
         stopMusic();
         mode = Mode::Profiles;
         profilesFromApp = fromApp && loggedIn;
@@ -2899,7 +3247,7 @@ struct App {
     }
 
     bool musicWanted() const {
-        return mode == Mode::Browse && loggedIn && errorMessage.empty() && cfg.menuMusicEnabled && musicSourceAvailable();
+        return mode == Mode::Browse && loggedIn && errorMessage.empty() && cfg.menuMusicEnabled && musicSourceAvailable() && !g_mini.active; // (not while a song plays)
     }
 
     void stopMusic() { music.stop(); }
@@ -2959,13 +3307,14 @@ struct App {
     }
 
     // --- Jellyfin backdrops ---
-    BackdropTracker backdropTracker;
     TapCounter usageTaps{5, 1.5}; // five quick taps on the sidebar counter -> celebration
 
     // The backdrop the UI wants behind it right now: the selected title's own, else the page's
     // (a series page behind its seasons), else none -- then the normal background (the static
     // one, or the animated one chosen in Settings) shows.
     std::string backdropWanted() const {
+        // Music playing in the menus: its blurred cover, over everything else (a song without one: as usual).
+        if (cfg.artBackground && musicInMenu() && !g_mini.artBackdrop.empty()) return g_mini.artBackdrop;
         if (!cfg.jellyfinBackdrops || mode != Mode::Browse || !loggedIn || !errorMessage.empty() || stack.empty())
             return std::string();
         const Frame& f = stack.back();
@@ -2980,25 +3329,8 @@ struct App {
         return std::string();
     }
 
-    // Every frame, before drawing (like updateMusic): picks the backdrop, loads it, and hands the
-    // fading layers to the UI.
-    void updateBackdrop() {
-        const double now = (double)OSTicksToMilliseconds(OSGetTime()) / 1000.0;
-        float curAspect = 0.0f, prevAspect = 0.0f;
-        ui::Texture cur = 0, prev = 0;
-        bool ready = false;
-        if (g_backdrops && !backdropTracker.curPath().empty())
-            ready = g_backdrops->get(backdropTracker.curPath(), BACKDROP_W, BACKDROP_H, &curAspect) != 0;
-        backdropTracker.update(backdropWanted(), ready, now);
-        if (g_backdrops) {
-            // Asking every frame keeps both pictures alive in the cache while they cross-fade.
-            if (!backdropTracker.curPath().empty())
-                cur = g_backdrops->get(backdropTracker.curPath(), BACKDROP_W, BACKDROP_H, &curAspect);
-            if (!backdropTracker.prevPath().empty())
-                prev = g_backdrops->get(backdropTracker.prevPath(), BACKDROP_W, BACKDROP_H, &prevAspect);
-        }
-        ui::setScreenBackdrop(prev, prevAspect, cur, curAspect, cur ? backdropTracker.curAlpha() : 0.0f);
-    }
+    // Every frame, before drawing (like updateMusic).
+    void updateBackdrop() { showBackdrop(backdropWanted()); }
 
     // Every frame: start or stop the music to match the settings/screen.
     // Main thread only: MenuMusic opens and closes the audio device on
@@ -3046,7 +3378,7 @@ struct App {
 
     // --- settings ---
 
-    enum SettingsRow { SetMusic, SetMusicDefault, SetCrt, SetAccent, SetUnlockRainbow, SetLight, SetBackground, SetBackdrops, SetStyle, SetSnow, SetClock, SetLogging,
+    enum SettingsRow { SetMusic, SetMusicDefault, SetMiniPlayer, SetBgmPlugin, SetBgmBridge, SetBgmOthers, SetBgmAbout, SetSafeGpu, SetCrt, SetAccent, SetUnlockRainbow, SetLight, SetBackground, SetBackdrops, SetArtBackground, SetStyle, SetCoverFlow, SetSnow, SetClock, SetLogging,
                        SetQuality, SetVideoScaling, SetH264Profile, SetAutoplay, SetGamepadScreen, SetDefaultTracks, SetStrictVideoGeometry, SetTestPicture, SetAccount,
                        SetAutoUpdates, SetCheckUpdates, SetAbout,
                        // Customization page: the custom palette editor and the artwork-reactive accent
@@ -3056,25 +3388,137 @@ struct App {
                        SetShapes, SetShapePlay, SetShapeSeek, SetShapeToggle, SetShapeDialog,
                        // ... their sizes (width, height per kind), the live button preview and "Reset defaults"
                        SetSizePlayW, SetSizePlayH, SetSizeSeekW, SetSizeSeekH, SetSizeToggleW, SetSizeToggleH, SetSizeDialogW, SetSizeDialogH,
-                       SetShapePreview, SetShapesReset };
+                       SetShapePreview, SetShapesReset,
+                       // The Cover Flow page (only there while Cover Flow is on): its look and feel
+                       SetCfSize, SetCfAngle, SetCfSpacing, SetCfReflection, SetCfSpeed, SetCfDvdOpens, SetCfRecordOut, SetCfSpin, SetCfFlip,
+                       SetCfInfo, SetCfBar, SetCfReset };
 
     // Settings has two pages (L / R or the tabs switch them): Customization (everything about how Ufin looks,
-    // the page Settings opens on) and Settings (everything else). Each remembers its own selection.
-    static constexpr int kSettingsPages = 2;
+    // the page Settings opens on) and Settings (everything else). A third, Cover Flow (how it looks and feels), is there
+    // only while Cover Flow is on. Each remembers its own selection.
+    static constexpr int kSettingsPagesMax = 4;
     int setPage = 0;
-    int setSel[kSettingsPages] = {0, 0};
+    int setSel[kSettingsPagesMax] = {0, 0, 0, 0};
+    int settingsPageCount() const { return cfg.coverFlow ? 4 : 3; }
     int customSlot = 0;                       // which of the palette's three colours the editor shows
     mutable customize::HueMemory hueMem;      // the hue a grey colour had before it went grey
     bool paletteDirty = false;                // palette edits are applied at once, saved a moment after the last one
     OSTime paletteEditAt = 0;
     OSTime heldSince = 0, heldLastFire = 0;   // d-pad / touch repeat on the editor's sliders
 
-    static const char* settingsPageName(int page) { return page == 0 ? "Customization" : "Settings"; }
+    static const char* settingsPageName(int page) {
+        static const char* const names[kSettingsPagesMax] = {"Customization", "Settings", "Background Music", "Cover Flow"};
+        return names[page];
+    }
+
+    // --- Settings > Cover Flow ---
+    // Snow: the saved setting, or Christmas Eve / Christmas Day (on for that session only, never saved).
+    bool snowTouched = false; // the person has used the Snow setting this session: Christmas no longer decides
+    static bool christmasToday() {
+        OSCalendarTime ct;
+        OSTicksToCalendarTime(OSGetTime(), &ct);
+        return christmas::isChristmasDay(ct.tm_mon + 1, ct.tm_mday); // (tm_mon counts from 0)
+    }
+    bool snowOn() const { return christmas::snowOn(cfg.snow, christmasToday(), snowTouched); }
+    static bool isCoverFlowRow(SettingsRow r) { return r >= SetCfSize && r <= SetCfReset; }
+    // The choice lists of the rows that have one (a value is an index into its list).
+    struct CfChoice { const int* value; const char* const* names; int count; const char* title; };
+    bool cfChoiceOf(SettingsRow r, CfChoice& c) const {
+        static const char* const sizes[] = {"Small", "Normal", "Large"};
+        static const char* const angles[] = {"Gentle", "Normal", "Steep"};
+        static const char* const spacings[] = {"Tight", "Normal", "Wide"};
+        static const char* const reflections[] = {"Off", "Subtle", "Normal", "Strong"};
+        static const char* const speeds[] = {"Relaxed", "Normal", "Snappy"};
+        switch (r) {
+            case SetCfSize: c = {&cfg.cfSize, sizes, 3, "Case size"}; return true;
+            case SetCfAngle: c = {&cfg.cfAngle, angles, 3, "Cover angle"}; return true;
+            case SetCfSpacing: c = {&cfg.cfSpacing, spacings, 3, "Spacing"}; return true;
+            case SetCfReflection: c = {&cfg.cfReflection, reflections, 4, "Reflections"}; return true;
+            case SetCfSpeed: c = {&cfg.cfSpeed, speeds, 3, "Animation speed"}; return true;
+            default: return false;
+        }
+    }
+    const bool* cfToggleOf(SettingsRow r, const char*& title) const {
+        switch (r) {
+            case SetCfDvdOpens: title = "DVD cases open"; return &cfg.cfDvdOpens;
+            case SetCfRecordOut: title = "Record slides out"; return &cfg.cfRecordOut;
+            case SetCfSpin: title = "Discs and records spin"; return &cfg.cfSpin;
+            case SetCfFlip: title = "Albums flip open"; return &cfg.cfFlip;
+            case SetCfInfo: title = "Details under the row"; return &cfg.cfInfo;
+            case SetCfBar: title = "Position bar"; return &cfg.cfBar;
+            default: return nullptr;
+        }
+    }
+    ui::CoverFlowLook coverFlowLook() const {
+        ui::CoverFlowLook l;
+        l.size = cfg.cfSize; l.angle = cfg.cfAngle; l.spacing = cfg.cfSpacing; l.reflection = cfg.cfReflection; l.speed = cfg.cfSpeed;
+        l.dvdOpens = cfg.cfDvdOpens; l.recordOut = cfg.cfRecordOut; l.spin = cfg.cfSpin; l.info = cfg.cfInfo; l.bar = cfg.cfBar;
+        return l;
+    }
+    // A (dir = 1) or Left / Right (dir = -1 / 1) on a Cover Flow row: the next / previous choice, a toggle, or "Reset".
+    void changeCoverFlowSetting(SettingsRow r, int dir) {
+        CfChoice c;
+        const char* title = "";
+        if (cfChoiceOf(r, c)) {
+            int* v = const_cast<int*>(c.value); // (the lookup is const so the list entries can use it; here it is the setting)
+            *v = (*v + dir + c.count) % c.count;
+            say(std::string(c.title) + ": " + c.names[*v]);
+        } else if (bool* b = const_cast<bool*>(cfToggleOf(r, title))) {
+            *b = !*b;
+            say(std::string(title) + (*b ? ": on" : ": off"));
+        } else if (r == SetCfReset) {
+            cfg.cfSize = cfg.cfAngle = cfg.cfSpacing = cfg.cfSpeed = 1;
+            cfg.cfReflection = 2;
+            cfg.cfDvdOpens = cfg.cfRecordOut = cfg.cfSpin = cfg.cfFlip = cfg.cfInfo = cfg.cfBar = true;
+            say("Cover Flow reset to the defaults");
+        }
+        applyLook();
+        saveConfig();
+    }
+    ui::ListEntry coverFlowEntry(SettingsRow r) const {
+        ui::ListEntry e;
+        e.icon = ui::Icon::Movie;
+        CfChoice c;
+        const char* title = "";
+        if (cfChoiceOf(r, c)) {
+            e.name = c.title;
+            e.tag = c.names[*c.value];
+        } else if (const bool* b = cfToggleOf(r, title)) {
+            e.name = title;
+            e.tag = onOff(*b);
+        } else {
+            e.name = "Reset to defaults";
+            e.tag = "";
+        }
+        switch (r) {
+            case SetCfSize: e.detail = "A: change  -  how big the cases are"; break;
+            case SetCfAngle: e.detail = "A: change  -  how far the cases beside the middle one are turned"; break;
+            case SetCfSpacing: e.detail = "A: change  -  how close the cases stand to each other"; break;
+            case SetCfReflection: e.detail = "A: change  -  the floor reflections under the cases (off: a little lighter to draw)"; break;
+            case SetCfSpeed: e.detail = "A: change  -  scrolling, cases opening and sleeves turning"; break;
+            case SetCfDvdOpens: e.detail = "A: switch  -  the selected case swings open and shows its disc"; break;
+            case SetCfRecordOut: e.detail = "A: switch  -  the selected album's record slides out of its sleeve"; break;
+            case SetCfSpin: e.detail = "A: switch  -  the disc and the record turn"; break;
+            case SetCfFlip: e.detail = "A: switch  -  an opened album turns over to show its tracks (off: the usual track list)"; break;
+            case SetCfInfo: e.detail = "A: switch  -  the title and details of the selected item under the row"; break;
+            case SetCfBar: e.detail = "A: switch  -  the position bar under the row (touch it to jump through a long list)"; break;
+            case SetCfReset: e.detail = "A: put every Cover Flow setting back to how it came"; break;
+            default: break;
+        }
+        return e;
+    }
 
     std::vector<SettingsRow> settingsRows() const {
         std::vector<SettingsRow> rows;
-        if (setPage == 0) {
-            rows = {SetStyle, SetLight, SetAccent};
+        const int page = setPage < settingsPageCount() ? setPage : 0; // (the Cover Flow page exists only while it is on)
+        if (page == 2) {
+            rows = {SetBgmPlugin, SetBgmBridge, SetBgmOthers, SetBgmAbout};
+        } else if (page == 3) {
+            rows = {SetCfAngle, // (case size: "cf_size" in the config file only)
+                     SetCfSpacing, SetCfReflection, SetCfSpeed, SetCfDvdOpens, SetCfRecordOut, SetCfSpin, SetCfFlip,
+                    SetCfInfo, SetCfBar, SetCfReset};
+        } else if (page == 0) {
+            rows = {SetStyle, SetCoverFlow, SetLight, SetAccent};
             if (cfg.rainbowEasterEgg) rows.push_back(SetUnlockRainbow);
             rows.push_back(SetCustomPalette);
             if (cfg.customPalette)
@@ -3087,10 +3531,10 @@ struct App {
                                          SetShapePlay, SetSizePlayW, SetSizePlayH, SetShapeSeek, SetSizeSeekW, SetSizeSeekH,
                                          SetShapeToggle, SetSizeToggleW, SetSizeToggleH, SetShapeDialog, SetSizeDialogW, SetSizeDialogH,
                                          SetShapesReset});
-            rows.insert(rows.end(), {SetBackground, SetBackdrops, SetSnow, SetCrt, SetClock});
+            rows.insert(rows.end(), {SetBackground, SetBackdrops, SetArtBackground, SetSnow, SetCrt, SetClock});
         } else {
-            rows = {SetMusic, SetMusicDefault, SetAutoplay, SetDefaultTracks, SetGamepadScreen, SetStrictVideoGeometry, SetQuality, SetVideoScaling, SetH264Profile,
-                    SetLogging, SetTestPicture, SetAccount, SetAutoUpdates, SetCheckUpdates, SetAbout};
+            rows = {SetMusic, SetMusicDefault, SetMiniPlayer, SetAutoplay, SetDefaultTracks, SetGamepadScreen, SetStrictVideoGeometry, SetQuality, SetVideoScaling, SetH264Profile,
+                    SetSafeGpu, SetLogging, SetTestPicture, SetAccount, SetAutoUpdates, SetCheckUpdates, SetAbout};
         }
         return rows;
     }
@@ -3123,6 +3567,7 @@ struct App {
     int qualityIndex() const { return quality::indexFor(cfg.videoBitrate, cfg.videoHeight); }
 
     ui::ListEntry settingsEntry(SettingsRow row) const {
+        if (isCoverFlowRow(row)) return coverFlowEntry(row);
         ui::ListEntry e;
         switch (row) {
             case SetMusic:
@@ -3137,6 +3582,15 @@ struct App {
                     e.detail = "Plays the music file in the assets folder -- or select a song and press -";
                 else
                     e.detail = "Put bgm.m4a in sd:/wiiu/apps/ufin/assets, or select a song and press -";
+                break;
+            case SetCfSize: case SetCfAngle: case SetCfSpacing: case SetCfReflection: case SetCfSpeed: case SetCfDvdOpens: case SetCfRecordOut:
+            case SetCfSpin: case SetCfFlip: case SetCfInfo: case SetCfBar: case SetCfReset:
+                break; // (the Cover Flow page: coverFlowEntry, above)
+            case SetMiniPlayer:
+                e.name = "Mini player";
+                e.icon = ui::Icon::Music;
+                e.tag = onOff(cfg.miniPlayer);
+                e.detail = "A: switch  -  a song plays in the menus with a player bar at the bottom (B on a top-level list or the stop button stops it)";
                 break;
             case SetMusicDefault:
                 e.name = "Restore default menu music";
@@ -3367,23 +3821,65 @@ struct App {
                 e.detail = h264::description(prof);
                 break;
             }
+            case SetBgmPlugin:
+                e.name = "Background music in games";
+                e.icon = ui::Icon::Music;
+                e.tag = !bgmStatus.installed ? "Not installed" : onOff(bgmStatus.enabled);
+                if (bgmNeedsRestart) e.tag += " (restart)";
+                e.detail = "Your Jellyfin music while you play. A: switch (asks first)";
+                break;
+            case SetBgmBridge:
+                e.name = "AudioBridge module";
+                e.icon = ui::Icon::Settings;
+                e.tag = !bridgePresent ? "Not installed" : (bridgeTag.empty() ? "Installed" : bridgeTag);
+                e.detail = "Experimental. A: download the latest version and replace the one on the SD card";
+                break;
+            case SetBgmOthers:
+                e.name = "Other AudioBridge plugins";
+                e.icon = ui::Icon::Info;
+                e.tag = bgmOthersOn.empty() ? "All off" : "On";
+                e.detail = bgmOthersOn.empty() ? "They have to be off while background music is on" : "On now: " + bgmOthersOn;
+                break;
+            case SetBgmAbout:
+                e.name = "How it works";
+                e.icon = ui::Icon::Help;
+                e.detail = "What turning it on does, and what to watch out for";
+                break;
+            case SetSafeGpu:
+                e.name = "Safe GPU mode";
+                e.icon = ui::Icon::Video;
+                e.tag = onOff(!cfg.gpuOverlap);
+                e.detail = "Draws one frame at a time: slower (mostly Cover Flow). Turn on if you see glitches or freezes";
+                break;
             case SetCrt:
                 e.name = "CRT mode";
                 e.icon = ui::Icon::Video;
                 e.tag = onOff(cfg.crt);
                 e.detail = "Scanlines, a phosphor glow and rounded tube corners -- over everything, video too";
                 break;
+            case SetCoverFlow:
+                e.name = "Cover Flow";
+                e.icon = ui::Icon::Movie;
+                e.tag = onOff(cfg.coverFlow);
+                e.detail = "A: switch  -  movies and shows as DVD cases, albums as vinyl sleeves  -  adds a Cover Flow page here";
+                break;
             case SetSnow:
                 e.name = "Snow";
                 e.icon = ui::Icon::Snow;
-                e.tag = onOff(cfg.snow);
-                e.detail = "Gentle snowfall over the menus";
+                e.tag = onOff(snowOn());
+                e.detail = (!cfg.snow && snowOn()) ? "It is Christmas: the snow turned itself on (this time only; it is not saved)" : "Gentle snowfall over the menus";
                 break;
             case SetBackdrops:
                 e.name = "Jellyfin backdrops";
                 e.icon = ui::Icon::Video;
                 e.tag = onOff(cfg.jellyfinBackdrops);
                 e.detail = "The selected title's backdrop behind the whole UI (uses more network)";
+                break;
+            case SetArtBackground:
+                e.name = "Album art background";
+                e.icon = ui::Icon::Album;
+                e.tag = onOff(cfg.artBackground);
+                e.detail = "While a song plays, its cover (blurred) is the background";
                 break;
             case SetLogging:
                 e.name = "Logging";
@@ -3474,6 +3970,7 @@ struct App {
         // renderer through the same theme colours. The artwork-reactive accent is an M3E-only extra on top.
         ui::setCustomPalette(cfg.customPalette, cfg.customColor, cfg.customArrange);
         ui::setAccent((ui::Accent)cfg.accent);
+        ui::setCoverFlowLook(coverFlowLook());
         g_artworkAccentOn = cfg.artworkAccent && cfg.m3Expressive && !cfg.liquidGlass;
         ui::setArtworkAccent(g_artworkAccentOn);
         {
@@ -3518,6 +4015,10 @@ struct App {
                 cfg.menuMusicEnabled = !cfg.menuMusicEnabled;
                 musicDeviceFailed = false;
                 say(cfg.menuMusicEnabled ? "Menu music on" : "Menu music off");
+                break;
+            case SetMiniPlayer:
+                cfg.miniPlayer = !cfg.miniPlayer;
+                say(cfg.miniPlayer ? "Music plays in the menus, with a mini player" : "Music opens the full player, as before");
                 break;
             case SetMusicDefault:
                 // Only the music choice goes back: no other setting is touched and no audio file is deleted.
@@ -3644,6 +4145,23 @@ struct App {
                 say(std::string("H.264 profile: ") + h264::displayName(prof));
                 break;
             }
+            case SetBgmPlugin:
+                toggleBgmPlugin();
+                return;
+            case SetBgmBridge:
+                updateBridgeFromSettings();
+                return;
+            case SetBgmOthers:
+                refreshBgm();
+                return;
+            case SetBgmAbout:
+                showCardUntilDismissed("Background music", bgmExplanation(), false);
+                return;
+            case SetSafeGpu:
+                cfg.gpuOverlap = !cfg.gpuOverlap;
+                ui::gfx().setOverlap(cfg.gpuOverlap);
+                say(cfg.gpuOverlap ? "Safe GPU mode off" : "Safe GPU mode on");
+                break;
             case SetCrt:
                 cfg.crt = !cfg.crt;
                 if (cfg.crt) say("CRT mode -- adjust your tracking");
@@ -3653,13 +4171,26 @@ struct App {
                 else if (cfg.m3Expressive) { cfg.m3Expressive = false; }
                 else { cfg.liquidGlass = true; }
                 break; // applyLook() (above) does the rest, and reports if the blur could not be set up
+            case SetCoverFlow:
+                cfg.coverFlow = !cfg.coverFlow;
+                say(cfg.coverFlow ? "Cover Flow on -- there is a Cover Flow page for its look (L / R)" : "Cover Flow off");
+                break;
+            case SetCfSize: case SetCfAngle: case SetCfSpacing: case SetCfReflection: case SetCfSpeed: case SetCfDvdOpens: case SetCfRecordOut:
+            case SetCfSpin: case SetCfFlip: case SetCfInfo: case SetCfBar: case SetCfReset:
+                changeCoverFlowSetting(row, 1);
+                return;
             case SetSnow:
-                cfg.snow = !cfg.snow;
+                cfg.snow = christmas::toggledSaved(cfg.snow, christmasToday(), snowTouched); // (on Christmas the first press turns the automatic snow off)
+                snowTouched = true;
                 if (cfg.snow) say("Let it snow");
                 break;
             case SetBackdrops:
                 cfg.jellyfinBackdrops = !cfg.jellyfinBackdrops;
                 say(cfg.jellyfinBackdrops ? "Jellyfin backdrops on" : "Jellyfin backdrops off");
+                break;
+            case SetArtBackground:
+                cfg.artBackground = !cfg.artBackground;
+                say(cfg.artBackground ? "Album art background on" : "Album art background off");
                 break;
             case SetLogging:
                 cfg.logging = !cfg.logging;
@@ -3808,7 +4339,7 @@ struct App {
     }
 
     void switchSettingsPage(int to) {
-        if (to < 0 || to >= kSettingsPages || to == setPage) return;
+        if (to < 0 || to >= settingsPageCount() || to == setPage) return;
         flushPalette(true);
         Frame& f = stack.back();
         setSel[setPage] = f.selected; // each page keeps where the cursor was
@@ -4185,10 +4716,51 @@ struct App {
     // Floating buttons the current list shows, left to right.
     std::vector<ui::FabKind> fabsFor(const Frame& f) const {
         std::vector<ui::FabKind> v;
-        if (f.kind != Frame::Kind::Items || !library::sortable(f.sortKind)) return v;
-        v.push_back(ui::FabKind::Sort);
-        if (f.sortKind == library::Kind::Playlists) v.push_back(ui::FabKind::NewPlaylist);
+        if (f.kind == Frame::Kind::Items && library::sortable(f.sortKind)) {
+            v.push_back(ui::FabKind::Sort);
+            if (f.sortKind == library::Kind::Playlists) v.push_back(ui::FabKind::NewPlaylist);
+        }
+        if (coverFlowPossible(f)) v.push_back(ui::FabKind::View); // last: in the corner, the one to reach for to switch view
         return v;
+    }
+
+    // --- Cover Flow (Settings > Customization): films, shows and albums as a row of DVD cases / vinyl sleeves ---
+
+    // A vinyl sleeve for what is music, a DVD case for the rest.
+    static ui::CoverKind coverKindOf(const JellyfinItem& it) {
+        return (it.type == "MusicAlbum" || it.type == "MusicArtist" || it.type == "Playlist") ? ui::CoverKind::Vinyl : ui::CoverKind::Dvd;
+    }
+    static bool coverFlowItem(const JellyfinItem& it) {
+        return it.type == "Movie" || it.type == "Series" || it.type == "Season" || it.type == "BoxSet" || it.type == "MusicAlbum" ||
+               it.type == "MusicArtist" || it.type == "Playlist";
+    }
+    // Can this list be shown as Cover Flow? Lists that have something to put on a cover: at least one film / show / album ...,
+    // and nothing that only reads as a row (songs, episodes, channels). A folder among the films just gets a case too.
+    bool coverFlowPossible(const Frame& f) const {
+        if (f.kind != Frame::Kind::Items && f.kind != Frame::Kind::Search && f.kind != Frame::Kind::Favorites) return false;
+        bool any = false;
+        for (const JellyfinItem& it : f.items) {
+            if (it.type == "Audio" || it.type == "Episode" || it.type == "TvChannel" || it.type == "Program" || it.type == "Video") return false;
+            if (coverFlowItem(it)) any = true;
+        }
+        return any;
+    }
+    bool coverFlowShown(const Frame& f) const { return cfg.coverFlow && coverFlowPossible(f); }
+    // Cover Flow: an opened album, artist or playlist is not a new screen: its tracks are on the back of the sleeve, turned
+    // over in the row it came from. True when `top` (the frame on top of the stack) is such a track list.
+    bool albumPanelShown(const Frame& top) const {
+        if (!cfg.cfFlip || stack.size() < 2 || &top != &stack.back() || top.kind != Frame::Kind::Items) return false;
+        const Frame& parent = stack[stack.size() - 2];
+        if (!coverFlowShown(parent) || parent.items.empty()) return false;
+        const JellyfinItem& it = parent.items[(size_t)std::max(0, std::min((int)parent.items.size() - 1, parent.selected))];
+        if (coverKindOf(it) != ui::CoverKind::Vinyl || it.id != top.id) return false;
+        for (const JellyfinItem& t : top.items) if (t.type != "Audio") return false; // (an artist's albums: an ordinary row)
+        return true;
+    }
+    // Whether left / right should auto-repeat right now (set by the main loop before it reads the d-pad).
+    bool coverFlowRepeatNow() const {
+        if (!loggedIn || !errorMessage.empty() || mode != Mode::Browse || stack.empty() || helpOpen || sortOpen || sidebarFocused || fabFocus >= 0) return false;
+        return coverFlowShown(stack.back());
     }
 
     // The criteria to offer (indices into the kind's table), for the list as it is loaded now.
@@ -4258,7 +4830,76 @@ struct App {
         bm.sortMenu.anchor = 0;
         for (size_t i = 0; i < bm.fabs.size(); i++) if (bm.fabs[i] == ui::FabKind::Sort) bm.sortMenu.anchor = (int)i;
         for (int i : sortChoices(f)) bm.sortMenu.options.push_back(library::optionsFor(f.sortKind).options[i].label);
+        if (albumPanelShown(f)) { // the tracks on the back of the sleeve: the panel's own rows
+            bm.coverFlow = true;
+            bm.panel.open = true;
+            bm.panel.selected = f.selected;
+            bm.panel.rows.resize(f.items.size());
+            bm.fabs.clear();
+        } else if (coverFlowShown(f)) { // Cover Flow's touch tests need the row's cases (their shape) and where it is
+            bm.coverFlow = true;
+            bm.selected = f.selected;
+            bm.total = f.queried && f.total > (int)f.items.size() ? f.total : 0;
+            bm.items.resize(f.items.size());
+            for (size_t i = 0; i < f.items.size(); i++) bm.items[i].cover = coverKindOf(f.items[i]);
+        }
         return bm;
+    }
+
+    // A finger on the Cover Flow row: a tap on a cover opens it (a side cover is brought to the middle first), a drag
+    // slides the row, a touch on the position bar jumps. Told apart on release, so a drag that starts on the middle
+    // cover does not open it. True when it took the touch.
+    struct FlowTouch { bool active = false, moved = false, onBar = false; float lastX = 0, startX = 0, acc = 0; int startHit = -1; } flowTouch;
+    OSTime flowMovedAt = 0; // when the row last moved (a held d-pad running into the left end must not jump to the sidebar)
+
+    bool flowTouchInput(Frame& f, bool tapped, float tx, float ty) {
+        const int count = (int)f.items.size();
+        auto select = [&](int i) {
+            i = std::max(0, std::min(count - 1, i));
+            if (i != f.selected) { f.selected = i; flowMovedAt = OSGetTime(); }
+        };
+        if (tapped) {
+            flowTouch = FlowTouch();
+            if (tx < ui::layout::SIDEBAR_W) return false; // the sidebar
+            const ui::BrowserModel bm = browserModelForHits(f);
+            if (ui::hitTestFab(bm, tx, ty) >= 0) return false; // the floating buttons
+            const int bar = ui::hitTestCoverFlowBar(bm, tx, ty);
+            if (bar >= 0) { flowTouch.active = flowTouch.onBar = true; select(bar); return true; }
+            if (ty < ui::layout::LIST_TOP - 10.0f) return false; // the header
+            sidebarFocused = false;
+            flowTouch.active = true;
+            flowTouch.startX = flowTouch.lastX = tx;
+            flowTouch.startHit = ui::hitTestCoverFlow(bm, tx, ty);
+            return true;
+        }
+        if (!flowTouch.active) return false;
+        if (g_touchHeld) {
+            if (flowTouch.onBar) {
+                const ui::BrowserModel bm = browserModelForHits(f);
+                const int i = ui::hitTestCoverFlowBar(bm, g_touchHeldX, ui::coverflow::SCRUB_Y + 4.0f); // (follows the finger sideways)
+                if (i >= 0) select(i);
+            } else {
+                flowTouch.acc += g_touchHeldX - flowTouch.lastX;
+                flowTouch.lastX = g_touchHeldX;
+                if (std::fabs(g_touchHeldX - flowTouch.startX) > 14.0f) flowTouch.moved = true;
+                const float STEP = 64.0f; // a swipe of this many pixels moves the row by one cover (the content follows the finger)
+                while (flowTouch.acc >= STEP) { select(f.selected - 1); flowTouch.acc -= STEP; }
+                while (flowTouch.acc <= -STEP) { select(f.selected + 1); flowTouch.acc += STEP; }
+            }
+            return true;
+        }
+        const FlowTouch t = flowTouch; // the finger is up
+        flowTouch = FlowTouch();
+        if (!t.onBar && !t.moved && t.startHit >= 0 && t.startHit < count) {
+            ui::pulse();
+            if (t.startHit == f.selected) {
+                const JellyfinItem picked = f.items[(size_t)f.selected]; // open() may reallocate the stack
+                open(picked);
+            } else {
+                select(t.startHit);
+            }
+        }
+        return true;
     }
 
     // Loads the rest of a long list (up to the cap), with a card, before something needs all of it.
@@ -4445,8 +5086,13 @@ struct App {
         const std::vector<ui::FabKind> fabs = fabsFor(f);
         if (index < 0 || index >= (int)fabs.size()) return;
         fabFocus = index;
-        if (fabs[(size_t)index] == ui::FabKind::Sort) openSortMenu(f);
-        else newPlaylistFromView(f);
+        const ui::FabKind k = fabs[(size_t)index];
+        if (k == ui::FabKind::Sort) openSortMenu(f);
+        else if (k == ui::FabKind::View) {
+            cfg.coverFlow = !cfg.coverFlow;
+            saveConfig();
+            say(cfg.coverFlow ? "Cover Flow on" : "Cover Flow off");
+        } else newPlaylistFromView(f);
     }
 
     // The add-to-playlist action on a song (right stick up / 1+2 / the row's "+"). In a playlist it also offers
@@ -4510,8 +5156,10 @@ struct App {
 
     // After playing something: reload the list so ticks / resume points
     // are current; Home is reloaded when we get back to it.
+    bool musicWasInMenu = false; // the playback that just ended was music in the menus: no "Updating" card flashing over them
     void refreshAfterPlayback() {
-        showBusy("Updating");
+        if (!musicWasInMenu) showBusy("Updating");
+        musicWasInMenu = false;
         loadFrame(client, stack.back());
         if (stack.size() > 1) homeStale = true;
         else findLiveTv();
@@ -4582,7 +5230,8 @@ struct App {
                 PlayQueue q(std::vector<JellyfinItem>{it}, 0, false, seed);
                 q.setRepeat(g_repeatMode == PlayQueue::Repeat::One ? PlayQueue::Repeat::One : PlayQueue::Repeat::Off);
                 std::string error;
-                const PlayResult r = playQueue(client, cfg, q, error);
+                PlayResult r = PlayResult::Stopped;
+                if (!startMusic(q, r, error)) return;
                 if (r == PlayResult::Error) { errorMessage = error; return; }
                 if (r != PlayResult::Completed) return;
             } else {
@@ -4598,6 +5247,99 @@ struct App {
         g_sessionScale = -1;
         g_qui.closeAll();
         refreshAfterPlayback();
+        openDeferred(); // (a video that was picked while music played in the menus)
+    }
+
+    // --- Music in the menus (see MiniSession) ---
+    bool musicInMenu() const { return g_mini.menuUsable() && mode == Mode::Browse; }
+    // The room the bar takes at the bottom of the lists: set once per frame, before anything is laid out or hit-tested.
+    void syncMiniLayout() {
+        ui::layout::bottomReserve() = ui::miniplayer::reserveFor(musicInMenu());
+        if (g_mini.pressedFrames > 0 && --g_mini.pressedFrames == 0) g_mini.pressedButton = -1;
+    }
+    // Plays a music queue -- or, while music is already playing in the menus, swaps the queue in under the player.
+    // False: it was swapped in (the original call is still playing it, so the caller has nothing to finish).
+    bool startMusic(PlayQueue& queue, PlayResult& result, std::string& error) {
+        if (g_mini.active) {
+            g_mini.replacement.reset(new PlayQueue(queue));
+            g_mini.cmdStop = true; // the track that plays ends; the player loop picks the new queue up
+            return false;
+        }
+        g_mini.active = true;
+        g_mini.enabled = cfg.miniPlayer && g_mini.menuFrame != nullptr;
+        g_mini.minimized = g_mini.enabled;
+        g_mini.cmdTogglePause = g_mini.cmdStop = false;
+        g_mini.cmdStep = 0;
+        g_mini.cmdSeek = -1.0;
+        g_mini.replacement.reset();
+        g_mini.pressedButton = -1;
+        g_mini.pressedFrames = 0;
+        g_mini.volumeOpen = g_mini.volumeDrag = false;
+        g_mini.itemId.clear();
+        g_mini.albumId.clear();
+        g_mini.artBackdrop.clear();
+        std::fill(std::begin(g_mini.levels), std::end(g_mini.levels), 0.0f);
+        result = playQueue(client, cfg, queue, error);
+        musicWasInMenu = g_mini.enabled;
+        g_mini.active = false;
+        g_mini.enabled = false;
+        g_mini.minimized = true;
+        g_mini.status.clear();
+        syncMiniLayout();
+        return true;
+    }
+    void stopMusicSession() { if (g_mini.active) g_mini.cmdStop = true; } // (takes effect at the player's next poll)
+    void openDeferred() {
+        if (!g_mini.hasDeferred) return;
+        const JellyfinItem it = g_mini.deferred;
+        g_mini.hasDeferred = false;
+        open(it);
+    }
+    // A touch on the bar, or the R stick / "-": carry it out.
+    void miniCommand(ui::miniplayer::Hit hit, float seekFraction) {
+        using ui::miniplayer::Hit;
+        using ui::miniplayer::Button;
+        int shown = -1;
+        switch (hit) {
+            case Hit::Prev: g_mini.cmdStep = -1; shown = (int)Button::Prev; break;
+            case Hit::Next: g_mini.cmdStep = 1; shown = (int)Button::Next; break;
+            case Hit::PlayPause: g_mini.cmdTogglePause = true; shown = (int)Button::PlayPause; break;
+            case Hit::Stop: g_mini.cmdStop = true; shown = (int)Button::Stop; break;
+            case Hit::Volume: g_mini.volumeOpen = !g_mini.volumeOpen; shown = (int)Button::Volume; break;
+            case Hit::Seek: g_mini.cmdSeek = ui::miniplayer::seekTarget(seekFraction, g_mini.duration); break;
+            case Hit::Maximize: case Hit::Body: g_mini.minimized = false; syncMiniLayout(); break; // the full player
+            case Hit::None: break;
+        }
+        if (shown >= 0) { g_mini.pressedButton = shown; g_mini.pressedFrames = 8; g_mini.pressCount++; }
+    }
+    void setMiniVolume(float v) { g_playbackVolume = std::max(0.0f, std::min(1.0f, v)); } // (pollMinimized applies it)
+    // The volume flyout while it is open: it takes the touches, Up / Down and B. True when it used the input.
+    bool miniVolumeInput(uint32_t pressed, bool tapped, float tx, float ty) {
+        if (tapped) {
+            if (ui::miniplayer::volumePanel().contains(tx, ty)) {
+                g_mini.volumeDrag = true;
+                setMiniVolume(ui::miniplayer::volumeFraction(ty));
+                return true;
+            }
+            g_mini.volumeOpen = false; // a touch elsewhere closes it; on the bar it also does what it says
+            const ui::miniplayer::Hit h = ui::miniplayer::hit(tx, ty);
+            if (h == ui::miniplayer::Hit::Volume) { g_mini.volumeOpen = true; return false; } // (miniCommand toggles it shut)
+            return h == ui::miniplayer::Hit::None;
+        }
+        const uint32_t up = BTN_UP | VPAD_STICK_R_EMULATION_UP, down = BTN_DOWN | VPAD_STICK_R_EMULATION_DOWN;
+        if (pressed & (up | down)) {
+            setMiniVolume(g_playbackVolume + ((pressed & up) ? 0.05f : -0.05f));
+            return true;
+        }
+        if (pressed & (VPAD_BUTTON_B | VPAD_BUTTON_STICK_R)) { g_mini.volumeOpen = false; return true; }
+        return false;
+    }
+    // Every frame: a finger held on the slider keeps setting the volume.
+    void updateMiniVolume(const input::State& in) {
+        g_volumeRepeat = musicInMenu() && g_mini.volumeOpen;
+        if (!musicInMenu()) { g_mini.volumeOpen = g_mini.volumeDrag = false; return; }
+        if (!in.touched || !g_mini.volumeOpen) g_mini.volumeDrag = false;
+        else if (g_mini.volumeDrag) setMiniVolume(ui::miniplayer::volumeFraction(in.touchY));
     }
 
     void open(const JellyfinItem& picked) {
@@ -4620,16 +5362,47 @@ struct App {
             PlayQueue queue(audioTracks(f.items, (size_t)f.selected, start), start, g_shuffleOn, seed);
             queue.setRepeat(g_repeatMode);
             std::string error;
-            const PlayResult pr = playQueue(client, cfg, queue, error);
+            PlayResult pr = PlayResult::Stopped;
+            if (!startMusic(queue, pr, error)) return; // (music was already playing in the menus: this queue took over)
             if (pr == PlayResult::Error) errorMessage = error;
             finishPlayback(pr == PlayResult::Completed);
         } else if (isPlayableItem(picked)) {
+            if (g_mini.active) {
+                // Music plays in the menus: stop it first (one audio device, one player), then open this.
+                g_mini.deferred = picked;
+                g_mini.hasDeferred = true;
+                g_mini.cmdStop = true;
+                return;
+            }
             finishPlayback(playVideo(picked));
         } else {
             Frame next = makeChildFrame(f, picked);
-            showBusy("Opening", {picked.name});
-            if (loadFrame(client, next)) stack.push_back(next);
-            else errorMessage = client.lastError();
+            if (coverFlowShown(f) && cfg.cfFlip && coverKindOf(picked) == ui::CoverKind::Vinyl) {
+                // Cover Flow: no "Opening" card (it would flash over the row). The frame is pushed unloaded, so the sleeve
+                // starts turning at once; the tracks are fetched as soon as its record has slid in.
+                next.pendingLoad = true;
+                stack.push_back(next);
+            } else {
+                // Anywhere else in Cover Flow (shows, seasons, collections, artists...) the "Opening" card is hidden too: it
+                // would flash over the row. The row simply stays until the page has loaded, then the new list shows.
+                if (!coverFlowShown(f)) showBusy("Opening", {picked.name});
+                if (loadFrame(client, next)) stack.push_back(next);
+                else errorMessage = client.lastError();
+            }
+        }
+    }
+
+    // Fetches the tracks of an album that was opened from Cover Flow, once the sleeve's record has slid in (or after a few
+    // frames when no Cover Flow is there to play the animation). A failure goes back to the row and shows the error.
+    void servicePendingLoad() {
+        if (stack.empty() || !stack.back().pendingLoad) return;
+        Frame& f = stack.back();
+        f.pendingFrames++;
+        if (f.pendingFrames < 3 || (!ui::coverFlowPanelStarted() && f.pendingFrames < 45)) return;
+        f.pendingLoad = false;
+        if (!loadFrame(client, f)) {
+            errorMessage = client.lastError();
+            stack.pop_back();
         }
     }
 
@@ -4752,9 +5525,11 @@ struct App {
         g_shuffleOn = true; // "+" turns the Shuffle button on, so it shows as on in the player
         queue.setRepeat(g_repeatMode);
         std::string error;
-        const PlayResult pr = playQueue(client, cfg, queue, error);
+        PlayResult pr = PlayResult::Stopped;
+        if (!startMusic(queue, pr, error)) return; // (swapped into the music already playing in the menus)
         if (pr == PlayResult::Error) errorMessage = error;
         else if (pr == PlayResult::Completed) runUpNext();
+        openDeferred();
     }
 
     // --- input ---
@@ -4799,6 +5574,24 @@ struct App {
 
         if (helpOpen) { handleHelpInput(pressed, tapped, tapX, tapY); return; }
 
+        if (musicInMenu()) {
+            // Music in the menus: a touch on the bar, and the R stick -- Left / Right previous / next track, Down play / pause --
+            // and "-" for the full player. (Up on the R stick stays "add to a playlist" on a song.)
+            using ui::miniplayer::Hit;
+            if (g_mini.volumeOpen) {
+                if (miniVolumeInput(pressed, tapped, tapX, tapY)) return;
+            } else if (pressed & VPAD_BUTTON_STICK_R) { miniCommand(Hit::Volume, 0.0f); return; } // click the R stick
+            if (tapped) {
+                float frac = 0.0f;
+                const Hit h = ui::miniplayer::hit(tapX, tapY, &frac);
+                if (h != Hit::None) { miniCommand(h, frac); return; }
+            }
+            if (pressed & VPAD_STICK_R_EMULATION_LEFT) { miniCommand(Hit::Prev, 0.0f); return; }
+            if (pressed & VPAD_STICK_R_EMULATION_RIGHT) { miniCommand(Hit::Next, 0.0f); return; }
+            if (pressed & VPAD_STICK_R_EMULATION_DOWN) { miniCommand(Hit::PlayPause, 0.0f); return; }
+            if (pressed & VPAD_BUTTON_MINUS) { miniCommand(Hit::Maximize, 0.0f); return; }
+        }
+
         // The hidden usage celebration is on screen: any press or tap closes it (after its first
         // moments) and is otherwise swallowed, so it cannot also activate whatever is underneath.
         if (ui::usageCelebrationActive()) {
@@ -4837,13 +5630,17 @@ struct App {
 
         // Settings pages: L / R, or the tabs under the title.
         if (settings && (pressed & (VPAD_BUTTON_L | VPAD_BUTTON_R)) && !sidebarFocused) {
-            switchSettingsPage(customize::nextPage(setPage, (pressed & VPAD_BUTTON_L) ? -1 : 1, kSettingsPages));
+            switchSettingsPage(customize::nextPage(setPage, (pressed & VPAD_BUTTON_L) ? -1 : 1, settingsPageCount()));
             return;
         }
         if (settings && tapped) {
-            const int tab = ui::hitTestSettingsTab(tapX, tapY, kSettingsPages);
+            const int tab = ui::hitTestSettingsTab(tapX, tapY, settingsPageCount());
             if (tab >= 0) { switchSettingsPage(tab); return; }
         }
+
+        const bool flow = !special && count > 0 && coverFlowShown(f);
+        if (flow && (tapped || flowTouch.active) && flowTouchInput(f, tapped, tapX, tapY)) return;
+        if (!flow) flowTouch = FlowTouch();
 
         if (tapped) {
             // Tapping the sidebar's "Time used" counter five times in a row (touch screen only).
@@ -4856,6 +5653,27 @@ struct App {
             }
             usageTaps.reset(); // a tap anywhere else breaks the run
 
+            if (albumPanelShown(f) && tapX >= ui::layout::SIDEBAR_W) {
+                // The tracks on the back of the sleeve: a tap on a track selects it (a second tap plays it); a tap beside
+                // the panel turns the sleeve back, like B.
+                const ui::BrowserModel bm = browserModelForHits(f);
+                bool outside = false;
+                const int row = ui::hitTestAlbumPanel(bm, tapX, tapY, &outside);
+                if (row >= 0 && row < count) {
+                    ui::pulse();
+                    sidebarFocused = false;
+                    if (row == f.selected) { const JellyfinItem picked = f.items[(size_t)row]; open(picked); }
+                    else f.selected = row;
+                    return;
+                }
+                if (outside && tapY < 570.0f) {
+                    ui::pulse();
+                    stack.pop_back();
+                    return;
+                }
+                return;
+            }
+
             ui::ListWindow w = ui::computeListWindow(count, f.selected, ui::layout::visibleRows());
             if (!special && !sidebarFocused) {
                 // Floating buttons, and the "+" on a song row.
@@ -4864,12 +5682,14 @@ struct App {
                 if (fb >= 0) { activateFab(f, fb); return; }
                 for (int i = w.start; i < w.end; i++) {
                     if (f.items[(size_t)i].type != "Audio") continue;
-                    ui::Rect b = ui::layout::rowAddButton(ui::layout::listRow(i - w.start));
+                    const bool playing = musicInMenu() && f.items[(size_t)i].id == g_mini.itemId;
+                    ui::Rect b = ui::layout::rowAddButton(ui::layout::listRow(i - w.start), playing);
                     b.x -= 8; b.y -= 4; b.w += 16; b.h += 8;
                     if (b.contains(tapX, tapY)) { songPlaylistAction(f, i); return; }
                 }
             }
             ui::Hit hit = ui::hitTestBrowser(tapX, tapY, (int)secs.size(), w);
+            if (flow && hit.kind == ui::Hit::Kind::Row) hit.kind = ui::Hit::Kind::None; // (no list rows behind Cover Flow)
             if (hit.kind == ui::Hit::Kind::Sidebar || hit.kind == ui::Hit::Kind::Row) ui::pulse();
             if (hit.kind == ui::Hit::Kind::Sidebar) {
                 sidebarCursor = hit.index;
@@ -4936,7 +5756,7 @@ struct App {
 
         // Floating buttons (Sort, New playlist): Right from the list reaches them, Left / B / Up / Down leave.
         if (!special) {
-            const size_t nf = fabsFor(f).size();
+            const size_t nf = albumPanelShown(f) ? 0 : fabsFor(f).size(); // (no buttons while the tracks are on a sleeve)
             if (nf > 0 && fabFocus >= 0) {
                 if (pressed & BTN_RIGHT) fabFocus = std::min((int)nf - 1, fabFocus + 1);
                 else if (pressed & BTN_LEFT) fabFocus--; // from the first one: back to the list (-1)
@@ -4944,11 +5764,35 @@ struct App {
                 else if (pressed & VPAD_BUTTON_A) activateFab(f, fabFocus);
                 return;
             }
-            if (nf > 0 && (pressed & BTN_RIGHT)) { fabFocus = 0; return; }
+            // (a list: Right reaches them; Cover Flow uses Right to scroll, so Down does)
+            if (nf > 0 && (pressed & (flow ? BTN_DOWN : BTN_RIGHT))) { fabFocus = 0; return; }
+        }
+
+        // Cover Flow: left / right scroll the row (they repeat while held), up does nothing, L / R page as in a list.
+        if (flow && !special) {
+            if (pressed & BTN_RIGHT) {
+                if (f.selected < count - 1) { f.selected++; flowMovedAt = OSGetTime(); }
+                return;
+            }
+            if (pressed & BTN_LEFT) {
+                if (f.selected > 0) { f.selected--; flowMovedAt = OSGetTime(); return; }
+                // at the first cover: the sidebar -- unless the row only just ran into the end while Left was held
+                if (OSTicksToMilliseconds(OSGetTime() - flowMovedAt) < 350) return;
+                sidebarFocused = true;
+                Section cur = currentSection();
+                for (size_t i = 0; i < secs.size(); i++) if (secs[i] == cur) sidebarCursor = (int)i;
+                return;
+            }
+            if (pressed & (BTN_UP | BTN_DOWN)) return;
         }
 
         // Settings > Customization: left / right work the selected row's control (a slider, or a row of chips),
         // held down they repeat; a finger held on a slider's - / + does too.
+        if (settings && count > 0 && isCoverFlowRow(setRows[(size_t)f.selected]) && (pressed & (BTN_LEFT | BTN_RIGHT))) {
+            // Settings > Cover Flow: Left / Right go back / forward through a row's choices (A goes forward).
+            if (setRows[(size_t)f.selected] != SetCfReset) changeCoverFlowSetting(setRows[(size_t)f.selected], (pressed & BTN_RIGHT) ? 1 : -1);
+            return;
+        }
         if (settings && count > 0) {
             const SettingsRow cur = setRows[(size_t)f.selected];
             const bool slider = isSliderRow(cur);
@@ -5018,6 +5862,8 @@ struct App {
             if (stack.size() > 1) {
                 stack.pop_back();
                 if (stack.size() == 1 && homeStale) reloadHome();
+            } else if (ui::miniplayer::onBack(stack.size(), musicInMenu()) == ui::miniplayer::BackAction::StopMusic) {
+                stopMusicSession(); // B where there is nowhere further back to go stops the music playing in the menus
             } else {
                 sidebarFocused = true;
             }
@@ -5067,8 +5913,8 @@ struct App {
         } else {
             drawBrowserScreen();
         }
-        if (cfg.snow) ui::drawSnow((double)OSTicksToMilliseconds(OSGetTime()) / 1000.0);
-        ui::drawToast(toast, secondsSince(toastAt));
+        if (snowOn()) ui::drawSnow((double)OSTicksToMilliseconds(OSGetTime()) / 1000.0);
+        ui::drawToast(toast, secondsSince(toastAt), toastSeconds);
     }
 
     // How "add to playlist" is pressed on the controller used last (see input_map.h).
@@ -5078,7 +5924,8 @@ struct App {
     }
 
     void drawBrowserScreen() const {
-        const Frame& f = stack.back();
+        const Frame* panelFrame = albumPanelShown(stack.back()) ? &stack.back() : nullptr; // tracks on a turned-over sleeve
+        const Frame& f = panelFrame ? stack[stack.size() - 2] : stack.back();
         const bool settings = (f.kind == Frame::Kind::Settings);
         const bool syncPage = (f.kind == Frame::Kind::SyncPlay);
         ui::BrowserModel m;
@@ -5112,7 +5959,7 @@ struct App {
 
         m.title = f.title;
         if (stack.size() > 1 && !settings && !syncPage) {
-            for (size_t i = 0; i < stack.size(); i++) {
+            for (size_t i = 0; i < stack.size() - (panelFrame ? 1 : 0); i++) {
                 if (i) m.path += "  >  ";
                 m.path += stack[i].title;
             }
@@ -5124,34 +5971,47 @@ struct App {
             m.hints = {{"A", "Select"}, {"ZR", "Refresh"}, {"B", "Back"}};
         } else if (settings) {
             for (SettingsRow row : settingsRows()) m.items.push_back(settingsEntry(row));
-            m.tabs = {settingsPageName(0), settingsPageName(1)};
-            m.tabSelected = setPage;
+            for (int pg = 0; pg < settingsPageCount(); pg++) m.tabs.push_back(settingsPageName(pg));
+            m.tabSelected = std::min(setPage, settingsPageCount() - 1);
             m.hints = {{"A", "Change"}, {"L R", "Page"}};
             if (!m.items.empty()) {
                 const SettingsRow cur = settingsRows()[(size_t)std::min(f.selected, (int)m.items.size() - 1)];
-                if (isSliderRow(cur) || cur == SetCustomColours || cur == SetAccent || isShapeRow(cur)) m.hints.insert(m.hints.begin() + 1, ui::Hint{"< >", "Adjust"});
+                if (isSliderRow(cur) || cur == SetCustomColours || cur == SetAccent || isShapeRow(cur) || (isCoverFlowRow(cur) && cur != SetCfReset)) m.hints.insert(m.hints.begin() + 1, ui::Hint{"< >", "Adjust"});
             }
             m.hints.push_back({"B", "Back"});
         } else {
             if (f.kind == Frame::Kind::LiveTv) m.emptyMessage = "No channels. Set up a tuner in Jellyfin.";
             if (f.kind == Frame::Kind::Search) m.emptyMessage = "No results for \"" + f.id + "\".";
             m.items.reserve(f.items.size());
+            const bool flow = coverFlowShown(f);
             const ui::ListWindow visible =
                 ui::computeListWindow((int)f.items.size(), f.selected, ui::layout::visibleRows());
             for (int i = 0; i < (int)f.items.size(); i++) {
                 const JellyfinItem& item = f.items[(size_t)i];
                 ui::ListEntry e;
-                e.name = itemDisplayName(item);
-                e.tag = itemTag(item);
-                e.detail = itemDetail(item);
+                // (the text only for rows that can be seen: building it for every item of a long list each frame is slow)
+                if (flow ? std::abs(i - f.selected) <= ui::coverflow::REACH + 1 : (i >= visible.start - 2 && i < visible.end + 2)) {
+                    e.name = itemDisplayName(item);
+                    e.tag = itemTag(item);
+                    e.detail = itemDetail(item);
+                }
                 e.icon = itemIcon(item);
                 applyUserState(item, e);
                 e.addable = (item.type == "Audio");
-                if (i >= visible.start && i < visible.end) {
+                e.playing = musicInMenu() && item.id == g_mini.itemId;
+                e.playingAlbum = musicInMenu() && item.id == g_mini.albumId;
+                if (flow) {
+                    // Cover Flow: a bigger picture, for the covers in view and the ones about to scroll in
+                    e.cover = coverKindOf(item);
+                    if (std::abs(i - f.selected) <= ui::coverflow::REACH + 1)
+                        e.art = artFor(item, ui::layout::COVER_IMAGE_MAX_W, ui::layout::COVER_IMAGE_MAX_H, &e.artAspect);
+                } else if (i >= visible.start && i < visible.end) {
                     e.art = artFor(item, ui::layout::ROW_IMAGE_MAX_W, ui::layout::ROW_IMAGE_MAX_H, &e.artAspect);
                 }
-                m.items.push_back(e);
+                m.items.push_back(std::move(e));
             }
+            m.coverFlow = flow;
+            if (flow) m.coverKey = ui::coverflow::listKey((f.title + "|" + f.id).c_str(), f.tab);
             if (f.queried && f.total > (int)f.items.size()) m.total = f.total;
             if (f.tab >= 0) {
                 for (int t = 0; t < library::MusicViewCount; t++) m.tabs.push_back(library::musicViewName(t));
@@ -5179,11 +6039,14 @@ struct App {
             } else if (sortOpen) {
                 m.hints = {{"A", "Choose"}, {"B", "Close"}};
             } else if (fabFocus >= 0 && !m.fabs.empty()) {
-                m.hints = {{"A", m.fabs[(size_t)std::min(fabFocus, (int)m.fabs.size() - 1)] == ui::FabKind::Sort ? "Sort" : "New playlist"},
-                           {"<", "Back to the list"}};
+                const ui::FabKind fk = m.fabs[(size_t)std::min(fabFocus, (int)m.fabs.size() - 1)];
+                m.hints = {{"A", fk == ui::FabKind::Sort ? "Sort" : (fk == ui::FabKind::View ? (m.coverFlow ? "List view" : "Cover Flow") : "New playlist")},
+                           {m.coverFlow ? "Up" : "<", m.coverFlow ? "Back to the row" : "Back to the list"}};
             } else {
+                if (m.coverFlow) m.hints.push_back({"< >", "Browse"});
                 m.hints.push_back({"A", "Open"});
-                m.hints.push_back({"B", stack.size() > 1 ? "Back" : "Menu"});
+                m.hints.push_back({"B", stack.size() > 1 ? "Back" : (musicInMenu() ? "Stop music" : "Menu")});
+                if (musicInMenu()) m.hints.push_back({"-", "Player"});
                 m.hints.push_back({"X", "Search"});
                 const JellyfinItem* cur = f.items.empty() ? nullptr : &f.items[(size_t)std::min(f.selected, (int)f.items.size() - 1)];
                 bool song = cur && cur->type == "Audio";
@@ -5191,12 +6054,70 @@ struct App {
                 if (userItem) m.hints.push_back({"Y", cur->favorite ? "Unfavourite" : "Favourite"});
                 if (userItem && cur->type != "TvChannel") m.hints.push_back({"ZL", cur->played ? "Unwatched" : "Watched"});
                 if (f.tab >= 0) m.hints.push_back({"L R", "View"});
-                if (!m.fabs.empty()) m.hints.push_back({">", m.fabs.size() > 1 ? "Sort / New" : "Sort"});
+                if (!m.fabs.empty()) {
+                    auto fabName = [&](ui::FabKind k) { return k == ui::FabKind::Sort ? "Sort" : (k == ui::FabKind::View ? "View" : "New"); };
+                    std::string label = fabName(m.fabs[0]);
+                    if (m.fabs.size() == 2) label += std::string(" / ") + fabName(m.fabs[1]);
+                    else if (m.fabs.size() > 2) label = "Options";
+                    m.hints.push_back({m.coverFlow ? "Down" : ">", label});
+                }
                 if (song) m.hints.push_back({addHintButton(), "Add to playlist"});
                 if (canShuffle()) m.hints.push_back({"+", "Shuffle"});
                 if (song) m.hints.push_back({"-", "Menu music"});
                 if (m.hints.size() < 7) m.hints.push_back({"ZR", "Refresh"});
             }
+        }
+        if (panelFrame) {
+            // The opened album / artist / playlist on the back of the selected sleeve: its tracks, as the list would show them.
+            const Frame& t = *panelFrame;
+            const size_t sel = (size_t)std::max(0, std::min((int)f.items.size() - 1, f.selected));
+            const JellyfinItem& album = f.items[sel];
+            ui::AlbumPanel& pn = m.panel;
+            pn.open = true;
+            pn.title = itemDisplayName(album);
+            const int tracks = std::max((int)t.items.size(), t.queried ? t.total : 0);
+            pn.subtitle = itemDetail(album);
+            if (tracks > 0) pn.subtitle += std::string(pn.subtitle.empty() ? "" : "  -  ") + std::to_string(tracks) + (tracks == 1 ? " track" : " tracks");
+            pn.art = m.items[sel].art;
+            pn.artAspect = m.items[sel].artAspect;
+            pn.blur = artBlurFor(album, 128, &pn.blurAspect); // the cover, blurred: the back of the sleeve
+            pn.emptyMessage = t.items.empty() ? "No tracks." : "";
+            pn.selected = t.selected;
+            pn.total = (t.queried && t.total > (int)t.items.size()) ? t.total : 0;
+            pn.rows.reserve(t.items.size());
+            for (int i = 0; i < (int)t.items.size(); i++) {
+                const JellyfinItem& tr = t.items[(size_t)i];
+                ui::ListEntry e;
+                if (std::abs(i - t.selected) <= ui::coverflow::panelRows() + 1) { // (as above: the rows in view)
+                    e.name = itemDisplayName(tr);
+                    e.detail = itemDetail(tr);
+                }
+                e.icon = itemIcon(tr);
+                e.playing = musicInMenu() && tr.id == g_mini.itemId;
+                if (std::abs(i - t.selected) <= 4) e.art = artFor(tr, ui::layout::ROW_IMAGE_MAX_W, ui::layout::ROW_IMAGE_MAX_H, &e.artAspect);
+                pn.rows.push_back(std::move(e));
+            }
+            m.fabs.clear();
+            m.fabFocus = -1;
+            m.hints = {{"Up Down", "Select"}, {"A", "Play"}, {"B", "Back"}, {"Y", "Favourite"}};
+            if (!t.items.empty() && (size_t)t.selected < t.items.size()) m.hints[3].label = t.items[(size_t)t.selected].favorite ? "Unfavourite" : "Favourite";
+            m.hints.push_back({addHintButton(), "Add to playlist"});
+        }
+        if (musicInMenu()) {
+            m.mini.visible = true;
+            m.mini.title = g_mini.title;
+            m.mini.subtitle = g_mini.subtitle;
+            m.mini.status = g_mini.status;
+            m.mini.art = g_mini.art;
+            m.mini.artAspect = g_mini.artAspect;
+            m.mini.position = g_mini.position;
+            m.mini.duration = g_mini.duration;
+            m.mini.paused = g_mini.paused;
+            m.mini.pressed = g_mini.pressedButton;
+            m.mini.pressCount = g_mini.pressCount;
+            m.mini.volume = g_playbackVolume;
+            m.mini.volumeOpen = g_mini.volumeOpen;
+            std::copy(std::begin(g_mini.levels), std::end(g_mini.levels), std::begin(m.mini.levels));
         }
         ui::drawBrowser(m);
         if (helpOpen) {
@@ -5255,6 +6176,7 @@ int main(int argc, char** argv) {
     g_usage.start(cfg.usageSeconds, monotonicSeconds()); // sidebar "Time used" counter
     if (cfg.deviceId.empty()) cfg.deviceId = "ufin-" + makePlaySessionId((uint64_t)OSGetTime(), 7).substr(0, 16);
     ui::gfx().setCrt(cfg.crt);
+    ui::gfx().setOverlap(cfg.gpuOverlap);
 
     // Start-up update check (on by default; Settings or Y on the prompt turn it off). It runs once, a
     // couple of seconds after sign-in, on a worker thread; its answer is handled in the loop below.
@@ -5318,15 +6240,20 @@ int main(int argc, char** argv) {
     app->stack[0].kind = Frame::Kind::Views;
     app->stack[0].title = "Libraries";
     app->startUp();
+    app->checkBgmPlugin(); // (after startUp, so its notice is not lost while signing in)
 
     RepeatState repeat;
     bool wasTouched = false;
 
-    while (procRunningTracked()) {
+    // One frame of the app: read the input, handle it, draw. It is a lambda so that music playing in the menus can run it from inside the
+    // player's idle callback (g_mini.menuFrame, see MiniSession): the menus stay alive while a song plays.
+    auto runFrame = [&]() {
+        app->syncMiniLayout(); // (the mini player bar takes room at the bottom of the lists: before anything is laid out or hit-tested)
         // GamePad + Wii Remotes / Pro Controllers, merged (see input.h).
         const input::State in = input::read();
         // Whatever the person does with the console is unpredictable: it seasons the TLS random pool (tls_conn.h).
         tlsconn::addEntropy(((uint64_t)(uint32_t)in.touchX << 32) ^ ((uint64_t)(uint32_t)in.touchY << 16) ^ in.hold ^ (uint64_t)OSGetTime());
+        g_flowRepeat = app->coverFlowRepeatNow();
         uint32_t pressed = withRepeat(in, repeat);
         g_dpadHeld = in.hold & (BTN_LEFT | BTN_RIGHT);
         g_touchHeld = in.touched && wasTouched; // (a finger that stays down; the first touch is the tap)
@@ -5334,6 +6261,7 @@ int main(int argc, char** argv) {
         g_touchHeldY = in.touchY;
         bool tapped = in.touched && !wasTouched;
         float tapX = in.touchX, tapY = in.touchY;
+        g_touchReleased = !in.touched && wasTouched;
         wasTouched = in.touched;
 
         // The update prompt, when there is one: over whatever screen this is, and it takes the input.
@@ -5351,11 +6279,16 @@ int main(int argc, char** argv) {
             } else {
                 scrollCard(updatePrompt, pressed);
             }
-        } else if (pressed || tapped) {
+        } else if (pressed || tapped || app->flowTouch.active) {
+            // (a finger on Cover Flow is followed every frame: the drag, and the lift that makes it a tap)
             app->handleInput(pressed, tapped, tapX, tapY);
         }
+        if (!in.touched) app->flowTouch.active = false; // (never carried over to a later touch or screen)
+        if (!updatePromptOpen) app->updateMiniVolume(in);
         app->pollQuickConnect();
         if (!updatePromptOpen) app->serviceSync();
+        // An album opened from Cover Flow: fetch its tracks once the sleeve has started to turn (every frame, not only on input).
+        if (!updatePromptOpen && app->mode == Mode::Browse && app->errorMessage.empty()) app->servicePendingLoad();
 
         // Start once, a couple of seconds after launch, wherever the user is (the sign-in screen included);
         // turning the setting on later starts it too.
@@ -5409,7 +6342,10 @@ int main(int argc, char** argv) {
             if (checking) ui::drawProgressToast("Checking for updates", updateShown / 100.0f, app->toastActive() ? 84.0f : 24.0f);
             if (updatePromptOpen) ui::drawMessage(updatePrompt);
         });
-    }
+    };
+    g_mini.menuFrame = runFrame;
+    while (procRunningTracked()) runFrame();
+    g_mini.menuFrame = nullptr;
 
     if (g_update.state.load() == 1) { // do not leave a half-finished request behind
         g_update.cancel = true;

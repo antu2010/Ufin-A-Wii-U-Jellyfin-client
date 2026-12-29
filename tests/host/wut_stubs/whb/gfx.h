@@ -1,0 +1,1 @@
+struct WHBGfxShaderGroup { int x; };

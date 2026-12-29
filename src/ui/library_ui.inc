@@ -12,11 +12,25 @@ static void fgText(ImDrawList* fg, float size, float x, float y, ImU32 c, const 
     fg->AddText(font(), size, ImVec2(x, y), c, t.c_str());
 }
 
-// A glyph centred in a round button: "+" or the sort bars.
-static void fabGlyph(ImDrawList* d, FabKind kind, float cx, float cy, ImU32 c) {
+// A glyph centred in a round button: "+", the sort bars, or the view switch. The view glyph shows where a press takes
+// you: the list (bars with bullets) while Cover Flow is on, the cover row (three cases) while the list is.
+static void fabGlyph(ImDrawList* d, FabKind kind, float cx, float cy, ImU32 c, bool flowOn) {
     if (kind == FabKind::NewPlaylist) {
         d->AddLine(ImVec2(cx - 10, cy), ImVec2(cx + 10, cy), c, 3.2f);
         d->AddLine(ImVec2(cx, cy - 10), ImVec2(cx, cy + 10), c, 3.2f);
+    } else if (kind == FabKind::View) {
+        if (flowOn) { // -> list
+            for (int i = -1; i <= 1; i++) {
+                d->AddCircleFilled(ImVec2(cx - 11, cy + i * 8.0f), 2.2f, c, 10);
+                d->AddLine(ImVec2(cx - 5, cy + i * 8.0f), ImVec2(cx + 11, cy + i * 8.0f), c, 3.0f);
+            }
+        } else {      // -> cover flow: a case in the middle, two turned ones beside it
+            d->AddRectFilled(ImVec2(cx - 5, cy - 11), ImVec2(cx + 5, cy + 11), c, 2.0f);
+            const ImVec2 l[4] = {ImVec2(cx - 15, cy - 6), ImVec2(cx - 8, cy - 9), ImVec2(cx - 8, cy + 9), ImVec2(cx - 15, cy + 6)};
+            const ImVec2 r[4] = {ImVec2(cx + 8, cy - 9), ImVec2(cx + 15, cy - 6), ImVec2(cx + 15, cy + 6), ImVec2(cx + 8, cy + 9)};
+            d->AddConvexPolyFilled(l, 4, c);
+            d->AddConvexPolyFilled(r, 4, c);
+        }
     } else { // three bars, long to short: "sort"
         d->AddLine(ImVec2(cx - 11, cy - 8), ImVec2(cx + 11, cy - 8), c, 3.2f);
         d->AddLine(ImVec2(cx - 11, cy), ImVec2(cx + 5, cy), c, 3.2f);
@@ -25,7 +39,7 @@ static void fabGlyph(ImDrawList* d, FabKind kind, float cx, float cy, ImU32 c) {
 }
 
 // One floating button: a circle (Plain, Liquid Glass) or the established M3E cookie.
-static void drawFab(ImDrawList* d, const Rect& r, FabKind kind, bool focus) {
+static void drawFab(ImDrawList* d, const Rect& r, FabKind kind, bool focus, bool flowOn) {
     const float cx = r.x + r.w * 0.5f, cy = r.y + r.h * 0.5f, rad = r.w * 0.5f;
     ImU32 glyph = IM_COL32(0xFF, 0xFF, 0xFF, 0xFF);
     if (g_m3e) {
@@ -41,12 +55,12 @@ static void drawFab(ImDrawList* d, const Rect& r, FabKind kind, bool focus) {
         d->AddCircleFilled(ImVec2(cx, cy), rad, focus ? accentMain() : accentDeep(), 40);
         if (focus) d->AddCircle(ImVec2(cx, cy), rad + 3.0f, col::TEXT, 40, 2.5f);
     }
-    fabGlyph(d, kind, cx, cy, glyph);
+    fabGlyph(d, kind, cx, cy, glyph, flowOn);
 }
 
 static void drawFabs(const BrowserModel& m) {
     const int n = (int)m.fabs.size();
-    for (int i = 0; i < n; i++) drawFab(dl(), layout::fabRect(i, n), m.fabs[(size_t)i], i == m.fabFocus && !m.sidebarFocused);
+    for (int i = 0; i < n; i++) drawFab(dl(), layout::fabRect(i, n), m.fabs[(size_t)i], i == m.fabFocus && !m.sidebarFocused, m.coverFlow);
 }
 
 int hitTestFab(const BrowserModel& m, float x, float y) {
@@ -60,8 +74,8 @@ int hitTestFab(const BrowserModel& m, float x, float y) {
 }
 
 // The "+" on a song row.
-static void drawRowAdd(const Rect& row, bool hot) {
-    const Rect b = layout::rowAddButton(row);
+static void drawRowAdd(const Rect& row, bool hot, bool playing) {
+    const Rect b = layout::rowAddButton(row, playing);
     const float cx = b.x + b.w * 0.5f, cy = b.y + b.h * 0.5f;
     const ImU32 fill = g_m3e ? g_m3c.secondaryContainer : (hot ? col::PANEL_HI : col::PANEL_HI);
     dl()->AddCircleFilled(ImVec2(cx, cy), b.w * 0.5f, fill, 28);
@@ -72,7 +86,7 @@ static void drawRowAdd(const Rect& row, bool hot) {
 
 bool hitTestRowAdd(const BrowserModel& m, int itemIndex, int slot, float x, float y) {
     if (itemIndex < 0 || itemIndex >= (int)m.items.size() || !m.items[(size_t)itemIndex].addable) return false;
-    Rect b = layout::rowAddButton(layout::listRow(slot));
+    Rect b = layout::rowAddButton(layout::listRow(slot), m.items[(size_t)itemIndex].playing);
     b.x -= 8; b.y -= 4; b.w += 16; b.h += 8;
     return b.contains(x, y);
 }

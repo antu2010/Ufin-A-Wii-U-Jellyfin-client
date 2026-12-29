@@ -118,6 +118,7 @@ bool loadConfigFromFile(const char* path, UfinConfig& outConfig, std::string& ou
     }
     outConfig.logging = boolean("logging", false);
     outConfig.jellyfinBackdrops = boolean("jellyfin_backdrops", false);
+    outConfig.artBackground = boolean("album_art_background", false);
     outConfig.menuMusicEnabled = boolean("menu_music", true);
     outConfig.menuMusicItemId = str("menu_music_item");
     outConfig.menuMusicName = str("menu_music_name");
@@ -175,9 +176,31 @@ bool loadConfigFromFile(const char* path, UfinConfig& outConfig, std::string& ou
     }
     outConfig.lightMode = boolean("light_mode", false);
     outConfig.snow = boolean("snow", false);
+    outConfig.miniPlayer = boolean("mini_player", true);
+    outConfig.coverFlow = boolean("cover_flow", false);
+    {
+        // Cover Flow's look: small choice lists; a missing, damaged or out-of-range value falls back to the default.
+        auto choice = [json](const char* key, int def, int maxValue) {
+            cJSON* item = cJSON_GetObjectItem(json, key);
+            if (!cJSON_IsNumber(item)) return def;
+            return (item->valueint >= 0 && item->valueint <= maxValue) ? item->valueint : def;
+        };
+        outConfig.cfSize = choice("cf_size", 1, 2);
+        outConfig.cfAngle = choice("cf_angle", 1, 2);
+        outConfig.cfSpacing = choice("cf_spacing", 1, 2);
+        outConfig.cfReflection = choice("cf_reflection", 2, 3);
+        outConfig.cfSpeed = choice("cf_speed", 1, 2);
+        outConfig.cfDvdOpens = boolean("cf_dvd_opens", true);
+        outConfig.cfRecordOut = boolean("cf_record_out", true);
+        outConfig.cfSpin = boolean("cf_spin", true);
+        outConfig.cfFlip = boolean("cf_flip", true);
+        outConfig.cfInfo = boolean("cf_info", true);
+        outConfig.cfBar = boolean("cf_bar", true);
+    }
     outConfig.liquidGlass = boolean("liquid_glass", false);
     outConfig.m3Expressive = boolean("m3_expressive", false) && !outConfig.liquidGlass; // one style at a time
     outConfig.glassRefraction = boolean("glass_refraction", true);
+    outConfig.gpuOverlap = boolean("gpu_overlap", true);
     {
         cJSON* stage = cJSON_GetObjectItem(json, "glass_refraction_stage");
         int v = cJSON_IsNumber(stage) ? stage->valueint : 6;
@@ -322,6 +345,7 @@ bool saveConfigToFile(const char* path, const UfinConfig& config, std::string& o
     setNum("usage_seconds", (double)config.usageSeconds);
     setBool("logging", config.logging);
     setBool("jellyfin_backdrops", config.jellyfinBackdrops);
+    setBool("album_art_background", config.artBackground);
     setBool("menu_music", config.menuMusicEnabled);
     setStr("menu_music_item", config.menuMusicItemId);
     setStr("menu_music_name", config.menuMusicName);
@@ -354,9 +378,23 @@ bool saveConfigToFile(const char* path, const UfinConfig& config, std::string& o
     setNum("background_effect", config.backgroundEffect);
     setBool("light_mode", config.lightMode);
     setBool("snow", config.snow);
+    setBool("mini_player", config.miniPlayer);
+    setBool("cover_flow", config.coverFlow);
+    setNum("cf_size", config.cfSize);
+    setNum("cf_angle", config.cfAngle);
+    setNum("cf_spacing", config.cfSpacing);
+    setNum("cf_reflection", config.cfReflection);
+    setNum("cf_speed", config.cfSpeed);
+    setBool("cf_dvd_opens", config.cfDvdOpens);
+    setBool("cf_record_out", config.cfRecordOut);
+    setBool("cf_spin", config.cfSpin);
+    setBool("cf_flip", config.cfFlip);
+    setBool("cf_info", config.cfInfo);
+    setBool("cf_bar", config.cfBar);
     setBool("liquid_glass", config.liquidGlass);
     setBool("m3_expressive", config.m3Expressive && !config.liquidGlass);
     setBool("glass_refraction", config.glassRefraction);
+    setBool("gpu_overlap", config.gpuOverlap);
     setNum("glass_refraction_stage", config.glassRefractionStage);
     setNum("visualizer_glass", config.visualizerGlass);
     setNum("glass_blur", config.glassBlur);

@@ -37,6 +37,7 @@ add_executable(ufin
     src/dns_client.cpp
     src/tls_roots.cpp
     src/update_check.cpp
+    src/audiobridge_fetch.cpp
     src/http_stream_reader.cpp
     src/jellyfin_client.cpp
     src/syncplay.cpp

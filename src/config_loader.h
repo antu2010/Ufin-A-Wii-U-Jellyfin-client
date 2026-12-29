@@ -48,6 +48,7 @@ struct UfinConfig {
     // the menus.
     long long usageSeconds = 0;     // total time Ufin has been used, in seconds (sidebar counter); saved every 30 min
     bool logging = false;           // write ufin_log.txt to the SD card (off: spares the card)
+    bool artBackground = false;     // while a song plays, its blurred cover is the background
     bool jellyfinBackdrops = false; // show the selected title's Jellyfin backdrop behind the whole UI
     bool menuMusicEnabled = true; // default on: plays assets/bgm.m4a unless a library song is chosen
     std::string menuMusicItemId;
@@ -74,6 +75,21 @@ struct UfinConfig {
     // back to Off by App::applyLook().
     int backgroundEffect = 0;
     bool snow = false;             // falling snow over the menus
+    bool miniPlayer = true;        // music plays in the menus with a mini player bar (off: the full player, B stops, as before)
+    bool coverFlow = false;        // movies / shows / albums as a row of DVD cases / vinyl sleeves instead of a list (Settings > Customization)
+    // How Cover Flow looks and feels (Settings > Cover Flow, a page that exists only while Cover Flow is on). Choices are
+    // indexes into short lists (see App::coverFlowChoice in main.cpp); the defaults are the look it shipped with.
+    int cfSize = 1;                // case size: 0 small, 1 normal, 2 large
+    int cfAngle = 1;               // how far the side covers turn: 0 gentle, 1 normal, 2 steep
+    int cfSpacing = 1;             // 0 tight, 1 normal, 2 wide
+    int cfReflection = 2;          // 0 off, 1 subtle, 2 normal, 3 strong
+    int cfSpeed = 1;               // animations: 0 relaxed, 1 normal, 2 snappy
+    bool cfDvdOpens = true;        // the selected DVD case opens (with the disc inside)
+    bool cfRecordOut = true;       // the selected album's record slides out of its sleeve
+    bool cfSpin = true;            // the disc and the record turn
+    bool cfFlip = true;            // an opened album turns its sleeve over to show the tracks (off: the usual track list)
+    bool cfInfo = true;            // the title and details under the row
+    bool cfBar = true;             // the position bar under the row
     bool liquidGlass = false;      // Liquid Glass UI: frosted, rounded, softly lit panels (default off)
     // Material 3 Expressive UI (default off). Mutually exclusive with liquidGlass (the UI style is exactly one
     // of Plain / Liquid Glass / M3E); if a hand-edited config.json sets both, loadConfig keeps Liquid Glass.
@@ -81,6 +97,9 @@ struct UfinConfig {
     // Liquid Glass bends the real picture behind it (needs a GPU copy of the frame per glass
     // layer). On by default; "glass_refraction": false falls back to the soft blurred glass.
     bool glassRefraction = true;
+    // The menus build the next frame while the GPU draws the last one (much smoother on busy screens). config.json only:
+    // "gpu_overlap": false makes them take turns again, should a console misbehave.
+    bool gpuOverlap = true;
     // Which steps of the frame-copy are performed (config.json only; ignored unless
     // glass_refraction is on). A bring-up ladder from real-hardware testing -- the default,
     // 6, is the lowest that works on a console (verified on a Wii U with a 1080p TV):

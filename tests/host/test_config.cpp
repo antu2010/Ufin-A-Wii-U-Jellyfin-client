@@ -255,6 +255,10 @@ int main() {
     CHECK_EQ(tok.backgroundEffect, 0);
     CHECK(!tok.lightMode);
     CHECK(!tok.snow);
+    CHECK(!tok.coverFlow); // Cover Flow is opt-in
+    CHECK(tok.miniPlayer); // the mini player is on unless turned off
+    CHECK(tok.cfSize == 1 && tok.cfAngle == 1 && tok.cfSpacing == 1 && tok.cfReflection == 2 && tok.cfSpeed == 1);
+    CHECK(tok.cfDvdOpens && tok.cfRecordOut && tok.cfSpin && tok.cfFlip && tok.cfInfo && tok.cfBar); // the shipped look
     CHECK(!tok.liquidGlass); // Liquid Glass UI is opt-in: off unless the setting says otherwise
     CHECK(!tok.m3Expressive); // so is Material 3 Expressive: Plain is the default style
     {
@@ -401,6 +405,21 @@ int main() {
         CHECK(loadConfigFromFile(pt.c_str(), sh, err));
         for (int i = 0; i < 4; i++) CHECK_EQ(sh.buttonShape[i], 0);
     }
+    {   // Cover Flow's look: damaged / out-of-range values fall back to the shipped look, good ones are kept.
+        UfinConfig cf;
+        std::string pc = writeTemp("cfbad", "{\"host\":\"h\",\"port\":1,\"username\":\"u\",\"password\":\"p\","
+                                   "\"cf_size\":9,\"cf_angle\":-1,\"cf_spacing\":\"wide\",\"cf_reflection\":3,\"cf_speed\":2,"
+                                   "\"cf_dvd_opens\":false,\"cf_spin\":\"no\",\"cf_bar\":false}");
+        CHECK(loadConfigFromFile(pc.c_str(), cf, err));
+        CHECK_EQ(cf.cfSize, 1);          // out of range: the default
+        CHECK_EQ(cf.cfAngle, 1);         // negative: the default
+        CHECK_EQ(cf.cfSpacing, 1);       // not a number: the default
+        CHECK_EQ(cf.cfReflection, 3);    // fine: kept
+        CHECK_EQ(cf.cfSpeed, 2);
+        CHECK(!cf.cfDvdOpens && !cf.cfBar);
+        CHECK(cf.cfSpin);                // not a boolean: the default (on)
+        CHECK(cf.cfRecordOut && cf.cfFlip && cf.cfInfo); // missing: on
+    }
     {   // Hand-edited / damaged values never break the load: bad colours keep their default, a bad arrangement is 0.
         UfinConfig bad;
         std::string pb = writeTemp("custombad", "{\"host\":\"h\",\"port\":1,\"username\":\"u\",\"password\":\"p\","
@@ -464,6 +483,10 @@ int main() {
         c.backgroundEffect = 3;
         c.lightMode = true;
         c.snow = true;
+        c.coverFlow = true;
+        c.miniPlayer = false;
+        c.cfSize = 2; c.cfAngle = 0; c.cfSpacing = 2; c.cfReflection = 3; c.cfSpeed = 0;
+        c.cfDvdOpens = false; c.cfRecordOut = false; c.cfSpin = false; c.cfFlip = false; c.cfInfo = false; c.cfBar = false;
         c.liquidGlass = true;
         c.m3Expressive = true; // (both set by hand: saving keeps Liquid Glass only -- one style at a time)
         c.glassDebug = true;
@@ -496,6 +519,10 @@ int main() {
         CHECK_EQ(back.backgroundEffect, 3);
         CHECK(back.lightMode);
         CHECK(back.snow);
+        CHECK(back.coverFlow);
+        CHECK(!back.miniPlayer);
+        CHECK(back.cfSize == 2 && back.cfAngle == 0 && back.cfSpacing == 2 && back.cfReflection == 3 && back.cfSpeed == 0);
+        CHECK(!back.cfDvdOpens && !back.cfRecordOut && !back.cfSpin && !back.cfFlip && !back.cfInfo && !back.cfBar);
         CHECK(back.liquidGlass);
         CHECK(!back.m3Expressive);
         CHECK(back.glassDebug);

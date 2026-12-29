@@ -9,6 +9,7 @@
 // Ufin's own shapes and icons (no assets needed).
 #pragma once
 #include "layout.h"
+#include "miniplayer_core.h"
 #include "../lyrics.h"
 
 #include <cstdint>
@@ -52,6 +53,10 @@ struct RowWidget {
     int count() const { return kind == Kind::Shapes ? (int)shapes.size() : (int)colours.size(); }
 };
 
+// What a Cover Flow case looks like for an item: a DVD case (movies, shows, seasons, collections) or a vinyl record
+// sleeve with the record peeking out (albums, artists, playlists). See coverflow_draw.inc.
+enum class CoverKind : uint8_t { Dvd, Vinyl };
+
 struct ListEntry {
     std::string name;
     std::string tag;     // right-aligned, e.g. "2008  1:52:00"
@@ -68,6 +73,9 @@ struct ListEntry {
     bool grouped = false;   // part of one long panel with the neighbouring grouped rows (the palette editor)
     bool dimmed = false;    // greyed out: shown, but not usable right now
     bool addable = false;   // a song: shows the little "+" (touch: add to a playlist)
+    CoverKind cover = CoverKind::Dvd; // Cover Flow: which case this item is shown in
+    bool playing = false;   // the song the mini player is playing: shows the little waveform
+    bool playingAlbum = false; // the album that song is on: Cover Flow spins its record
 };
 
 struct SidebarEntry {
@@ -75,8 +83,9 @@ struct SidebarEntry {
     Icon icon = Icon::None;
 };
 
-// Floating round buttons at the bottom right of a list (circle in Plain and Liquid Glass, the cookie in M3E).
-enum class FabKind { Sort, NewPlaylist };
+// Floating round buttons at the bottom right of a list or of Cover Flow (circle in Plain and Liquid Glass, the cookie in M3E).
+// View switches between the list and Cover Flow (its glyph shows where a press takes you).
+enum class FabKind { Sort, NewPlaylist, View };
 
 // The sort flyout, anchored above the Sort button: the criteria, then the direction.
 struct SortMenuModel {
@@ -88,6 +97,36 @@ struct SortMenuModel {
     int cursor = 0;                    // 0..options.size(); options.size() = the direction row
     bool descending = false;
     std::string directionText;         // "Newest first"
+};
+
+// The mini player bar at the bottom of the menus while music plays in them (see miniplayer_core.h for its geometry).
+struct MiniPlayerModel {
+    bool visible = false;
+    std::string title, subtitle;
+    std::string status;            // "Buffering 3 / 15 s" ...: shown instead of the time while it is non-empty
+    Texture art = 0;
+    float artAspect = 0.0f;
+    double position = 0.0, duration = 0.0;
+    bool paused = false;
+    int pressed = -1;              // a miniplayer::Button (as int) drawn pressed (touch, or the R stick)
+    uint32_t pressCount = 0;       // goes up with every press: starts the button's animation
+    float volume = 1.0f;           // 0..1
+    bool volumeOpen = false;       // the volume flyout
+    float levels[miniplayer::WAVE_BARS] = {}; // the waveform (0..1): the bar's, and the playing song's in the lists
+};
+
+// The back of the flipped sleeve (Cover Flow, albums / artists / playlists): the tracks of the opened item, shown on a
+// blurred copy of its cover. While `open` the selected sleeve is turned over into a panel; clearing it turns it back.
+struct AlbumPanel {
+    bool open = false;
+    std::string title, subtitle, emptyMessage;
+    Texture art = 0;               // the cover (the little picture in the header)
+    float artAspect = 0.0f;
+    Texture blur = 0;              // the cover, blurred (ImageCache::getBlurred): stretched over the whole back it is its background
+    float blurAspect = 0.0f;
+    std::vector<ListEntry> rows;   // the tracks (art only needed for the rows near `selected`)
+    int selected = 0;
+    int total = 0;                 // tracks in all, when only part is loaded (0 = rows.size())
 };
 
 struct BrowserModel {
@@ -110,6 +149,13 @@ struct BrowserModel {
     int fabFocus = -1;             // the one the controller cursor is on, -1 = none
     SortMenuModel sortMenu;        // the flyout, drawn over everything while open
     int total = 0;                 // items in the whole list when only part is loaded (0 = items.size())
+    // Cover Flow (Settings > Customization > Cover Flow): the items are drawn as a row of DVD cases / vinyl sleeves
+    // instead of list rows. `items` keeps the whole loaded list; only the entries within coverflow::REACH of
+    // `selected` need `art` (a bigger picture than the list's: ui::layout::COVER_IMAGE_MAX_W x _H).
+    bool coverFlow = false;
+    uint32_t coverKey = 0;         // which list this is (ui::coverflow::listKey): a new list starts at its selection
+    AlbumPanel panel;              // an opened album on the back of the selected sleeve (coverFlow only)
+    MiniPlayerModel mini;          // music playing in the menus: the player bar at the bottom
 };
 
 // The New playlist dialog.
@@ -465,6 +511,8 @@ void tickTheme(double time);
 
 // Falling snow over the menus (drawn on top; call after the screen).
 void drawSnow(double time);
+// The Wii Remote's cursor: a numbered hand (player 0-3) whose fingertip is at (x, y), a fist while pressed.
+void drawHand(float x, float y, int player, bool pressed);
 
 // ImGui style colours for anything drawn with widgets (little is).
 void applyTheme();
@@ -475,6 +523,33 @@ void drawPlaylistPicker(const PlaylistPickerModel& model); // over whatever is d
 
 // Touch tests for the library chrome. All return -1 for "nothing".
 int hitTestFab(const BrowserModel& m, float x, float y);                  // index into m.fabs
+// Cover Flow touch tests (the row as it is drawn right now, animation included). The item index of the cover at
+// (x, y), or -1.
+int hitTestCoverFlow(const BrowserModel& m, float x, float y);
+// A touch on the position bar under the row: the item index it points at, or -1 when (x, y) is not on the bar.
+int hitTestCoverFlowBar(const BrowserModel& m, float x, float y);
+// The track row at (x, y) on the album panel (an index into panel.rows), or -1; *outside is set when the touch is not
+// on the panel at all (a tap there turns the sleeve back).
+int hitTestAlbumPanel(const BrowserModel& m, float x, float y, bool* outside);
+// Cover Flow: has the opened album's sleeve got past the first beat of turning over (its record slid in)? The app loads the
+// tracks right then, so the stall of the fetch falls between the two beats instead of in front of the animation.
+bool coverFlowPanelStarted();
+// How Cover Flow looks and feels (Settings > Cover Flow): indexes into short lists, see setCoverFlowLook in
+// coverflow_draw.inc for what each one means. The defaults are the look it shipped with.
+struct CoverFlowLook {
+    int size = 1;        // 0 small, 1 normal, 2 large
+    int angle = 1;       // 0 gentle, 1 normal, 2 steep
+    int spacing = 1;     // 0 tight, 1 normal, 2 wide
+    int reflection = 2;  // 0 off, 1 subtle, 2 normal, 3 strong
+    int speed = 1;       // 0 relaxed, 1 normal, 2 snappy
+    bool dvdOpens = true, recordOut = true, spin = true, info = true, bar = true;
+};
+void setCoverFlowLook(const CoverFlowLook& look);
+// How far the selected cover's own open animation has got (0 closed .. 1 open; a little over 1 in M3E's springy version):
+// it restarts at 0 whenever the selection changes. For tests.
+float coverFlowOpenAmount();
+// True while the row is still gliding towards the selected cover (tests, and so a tap is not taken for a drag).
+bool coverFlowMoving(const BrowserModel& m);
 // Sort flyout: 0..options-1 a criterion, options = the direction row, -2 = on the card but on no row.
 int hitTestSortMenu(const BrowserModel& m, float x, float y);
 bool hitTestRowAdd(const BrowserModel& m, int itemIndex, int slot, float x, float y); // the "+" on row `slot`

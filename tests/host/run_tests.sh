@@ -55,10 +55,15 @@ UI_FONT="${UI_FONT:-/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf}"
 CXXFLAGS="$CXXFLAGS -I$IMGUI" LIBS="$OUT/libimgui.a" \
     run test_ui "$HERE/test_ui.cpp" "$SRC/ui/app_ui.cpp" "$SRC/ui/format.cpp" "$SRC/ui/glass_core.cpp" \
     "$SRC/ui/model3d.cpp" "$SRC/image_cache.cpp" "$SRC/vendor/cJSON.c"
+CXXFLAGS="$CXXFLAGS -I$IMGUI" LIBS="$OUT/libimgui.a" \
+    run test_coverflow "$HERE/test_coverflow.cpp" "$SRC/ui/app_ui.cpp" "$SRC/ui/format.cpp" "$SRC/ui/glass_core.cpp" \
+    "$SRC/ui/model3d.cpp" "$SRC/image_cache.cpp" "$SRC/vendor/cJSON.c"
 RUN_ARGS=""
 run test_m3e_core "$HERE/test_m3e_core.cpp"
 run test_theme_core "$HERE/test_theme_core.cpp"
 run test_customize_logic "$HERE/test_customize_logic.cpp"
+run test_christmas "$HERE/test_christmas.cpp"
+run test_miniplayer "$HERE/test_miniplayer.cpp"
 run test_config    "$HERE/test_config.cpp" "$SRC/config_loader.cpp" "$SRC/vendor/cJSON.c"
 run test_jellyfin  "$HERE/test_jellyfin.cpp" "$SRC/jellyfin_client.cpp" "$SRC/http_client.cpp" "$SRC/net_conn.cpp" "$SRC/tls_conn.cpp" "$SRC/vendor/cJSON.c"
 run test_library  "$HERE/test_library.cpp" "$SRC/jellyfin_client.cpp" "$SRC/http_client.cpp" "$SRC/net_conn.cpp" "$SRC/tls_conn.cpp" "$SRC/vendor/cJSON.c"
@@ -78,6 +83,8 @@ run test_h264_diag "$HERE/test_h264_diag.cpp"
 # the glue to the console's system TLS (NSSL) against a fake NSSL (the real TLS cannot run on a PC).
 run test_update_check "$HERE/test_update_check.cpp" "$SRC/update_check.cpp" "$SRC/vendor/cJSON.c"
 run test_https_client "$HERE/test_https_client.cpp" "$SRC/https_client.cpp" "$SRC/http_client.cpp" "$SRC/net_conn.cpp" "$SRC/tls_conn.cpp"
+# Switching the background-music plugin on and off: renames on a temporary folder
+run test_plugin_toggle "$HERE/test_plugin_toggle.cpp"
 CXXFLAGS="$CXXFLAGS -DUFIN_TLS_NSSL" run test_https_nssl "$HERE/test_https_nssl.cpp" "$HERE/stubs/fake_nssl.cpp" "$SRC/https_client.cpp" "$SRC/http_client.cpp" "$SRC/net_conn.cpp" "$SRC/tls_conn.cpp"
 if [ -x "$OUT/test_https_nssl" ]; then "$OUT/test_https_nssl" noroots || status=1; "$OUT/test_https_nssl" emulator || status=1; fi
 # The DNS client (packets + a fake UDP server), and our own TLS client (vendored Mbed TLS, compiled once into a
@@ -93,6 +100,9 @@ if [ ! -f "$OUT/libmbedufin.a" ] || [ "$MBED/include/mbedtls/config.h" -nt "$OUT
     done
     rm -f "$OUT/libmbedufin.a"; ar rcs "$OUT/libmbedufin.a" "$OUT"/mbed/*.o
 fi
+# The AudioBridge download: fake GitHub, real ZIPs, a temporary SD folder
+CXXFLAGS="$CXXFLAGS -I$MBED/include -I$SRC/vendor" LIBS="$OUT/libmbedufin.a" \
+    run test_audiobridge_fetch "$HERE/test_audiobridge_fetch.cpp" "$SRC/audiobridge_fetch.cpp" "$SRC/vendor/cJSON.c"
 if command -v openssl >/dev/null 2>&1; then
     CXXFLAGS="$CXXFLAGS -DUFIN_TLS_MBEDTLS -I$MBED/include" LIBS="$OUT/libmbedufin.a" \
         run test_https_mbedtls "$HERE/test_https_mbedtls.cpp" "$SRC/https_client.cpp" "$SRC/http_client.cpp" "$SRC/net_conn.cpp" "$SRC/tls_conn.cpp" "$SRC/dns_client.cpp" "$SRC/tls_roots.cpp"
@@ -220,4 +230,6 @@ else
     echo "== FFmpeg-dependent tests SKIPPED (set FFMPEG_HOST to a static FFmpeg install prefix)"
 fi
 
+echo "== main.cpp syntax check"
+if ! bash "$HERE/check_main_syntax.sh"; then status=1; fi
 exit $status

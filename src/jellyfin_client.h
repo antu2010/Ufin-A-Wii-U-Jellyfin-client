@@ -51,6 +51,7 @@ struct JellyfinItem {
     float criticRating = -1.0f;
     int playCount = -1;
     std::string album, artist;  // songs / albums
+    std::string albumId;        // songs: the album it is on
     std::string playlistItemId; // an entry of a playlist (needed to remove it from there)
 };
 

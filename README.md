@@ -6,7 +6,19 @@ jellyfin client for the Nintendo Wii U
 
 A native Jellyfin client for the Nintendo Wii U, because why not XD.
 
-**Latest release: v1.3.5** Ufin is now out of beta!
+**Latest release: v1.4.0**
+
+## New in 1.4.0
+
+* **Cover Flow** (off by default, Settings > Customization): movies and shows as DVD cases, albums, artists and playlists as vinyl sleeves. The selected case swings open, the record slides out, and an album turns over to show its tracks. Works with buttons and touch, and has its own settings page. See [docs/cover-flow.md](docs/cover-flow.md).
+* **Mini player:** music keeps playing while you browse, with a player bar at the bottom of the menus. Animated buttons, a volume flyout, a waveform and, in Material 3 Expressive, the wavy progress line. See [docs/mini-player.md](docs/mini-player.md).
+* **Now playing at a glance:** a waveform marks the current song in lists and in Cover Flow, and the record of the album you are listening to spins.
+* **Album art background** (optional): a heavily blurred copy of the playing song's cover behind the whole app, back to your own background when the music stops.
+* **Wii Remote pointer:** point at the screen to get a hand cursor, in your accent colour. **A** clicks, and holding it drags. It also works on the on-screen keyboard.
+* **Background music in games** (off by default): the release includes the [Ufin Background Music](https://github.com/antu2010/Ufin-BGM) plugin, switched off. Turn it on in Settings > **Background Music**, then restart the console. See [Background music plugin](#background-music-plugin).
+* **Safe GPU mode** (Settings): draw one frame at a time, if you see glitches or freezes.
+* **Christmas snow:** it turns itself on for Christmas Eve and Christmas Day.
+* **Smoother menus:** only the pictures on screen are loaded, and the next frame is prepared while the last one is drawn.
 
 >Music, video playback and Live TV have been confirmed working on real Wii U hardware.
 >
@@ -77,6 +89,14 @@ A native Jellyfin client for the Nintendo Wii U, because why not XD.
 * ✅ Access the Up Next queue on the GamePad during movie playback
 * ✅ Additional music visualizer styles: Classic, 3D Terrain, Radial and Wave
 * ✅ Sync Play
+* ✅ Cover Flow (DVD cases and vinyl sleeves, albums that flip open), with its own settings page
+* ✅ Touch control of Cover Flow
+* ✅ Mini player: music plays while you browse
+* ✅ Mini player volume flyout (touch, or click the right stick and tilt it up / down)
+* ✅ Waveform on the playing song, and a spinning record for the playing album
+* ✅ Album art background
+* ✅ Wii Remote pointer with a hand cursor, including on the on-screen keyboard
+* ✅ Christmas snow
 * ❌ Wii U system inspired UI theme
 
 ### Implemented, but not yet fully tested on real hardware
@@ -91,7 +111,6 @@ Ufin currently relies on Jellyfin server-side transcoding for its known-good vid
 * Eventually, direct play where possible
 * Custom theming engine with json files
 * Improve playback stability across different network conditions.
-* Companion WUPS plugin to listen to music while playing a game
 
 ## Installation
 
@@ -114,6 +133,10 @@ Ufin currently relies on Jellyfin server-side transcoding for its known-good vid
    picture's shape with black bars where needed; `stretch` fills the whole screen and distorts it -- for a TV
    with its own 4:3 / 16:9 switch; `force_16_9` / `force_4_3` show the picture at that shape whatever the file
    says, as large as fits). The same choice is the Aspect row in the movie remote's gear flyout, live is also in Settings > Video scaling; a config without it behaves as `fit`.
+   `album_art_background` (`true` / `false`) is the same as the setting. Two keys exist only here:
+   `cf_size` (Cover Flow case size: `0` small, `1` normal, `2` large) and `gpu_overlap` (default `true`;
+   `false` makes the console wait for each frame to be drawn before preparing the next, if you see glitches;
+   the same as Settings > Safe GPU mode).
    With Liquid Glass on, panels and buttons bend the real picture behind them
    like glass (a copy of the frame is taken just before the glass is drawn).
    Set `"glass_refraction": false` to use the soft blurred glass instead. If a
@@ -123,6 +146,23 @@ Ufin currently relies on Jellyfin server-side transcoding for its known-good vid
    surfaces and the first copies.
 
 4. Insert the SD card into your Wii U and launch Ufin through your preferred homebrew method.
+
+## Background music plugin
+
+[Ufin Background Music](https://github.com/antu2010/Ufin-BGM) plays your Jellyfin music while a game is running.
+It is an Aroma plugin, is included in the release ZIP
+**switched off**, and plays through the [AudioBridge](https://github.com/antu2010/WiiU-AudioBridge) module, which
+is **not** in the ZIP: Ufin downloads it when you turn the plugin on. AudioBridge is still experimental and might
+cause problems with other homebrew apps.
+
+1. Sign in to Ufin once (the plugin uses the same account).
+2. Settings > **Background Music** tab > **Background music in games**, and confirm. Ufin downloads the latest
+   AudioBridge (needs internet), replaces the one on the SD card, and turns the plugin on.
+3. Restart the console (turn it off and on). Aroma only reads plugins at start-up.
+
+There is not enough plugin memory for it to run together with **DiiscordU Voice** or **SD Background Music**, so
+turning it on switches those off, along with the AudioBridge test plugins (their files are renamed to `.wps.disabled`). Turning it off does not switch
+them back on. If one of them is found switched on again when Ufin starts, Ufin's plugin is switched off instead.
 
 ## Screenshots
 
@@ -224,7 +264,7 @@ or a row. The pages are data in `src/help_content.h`.
 
 ## Settings
 
-Menu music, accent colour, animated background, Jellyfin backdrops, Liquid Glass UI (frosted, rounded panels; see docs/liquid-glass.md), CRT mode, snow, a clock, logging, and
+Menu music, accent colour, animated background, Jellyfin backdrops, Liquid Glass UI (frosted, rounded panels; see docs/liquid-glass.md), Cover Flow (see docs/cover-flow.md), the mini player (music plays in the menus, see docs/mini-player.md), album art background (the playing cover, blurred, behind the app), CRT mode, background music in games (its own tab), Safe GPU mode, snow (it also falls by itself on Christmas Eve and Christmas Day, for that session only: never saved), a clock, logging, and
 your account (switch profile). There may also be something hidden in *About*...
 
 * **Jellyfin backdrops** (off by default): while you browse, the selected title's Jellyfin
@@ -256,7 +296,10 @@ your account (switch profile). There may also be something hidden in *About*...
 | ZR                      | --                    | Refresh the list                                               |
 | +                       | +                     | Shuffle the selected album/playlist, or all songs in the list  |
 | -                       | -                     | Use the selected song as menu music                            |
-| Touch                   | --                    | Tap a sidebar entry or a list row                              |
+| Touch                   | Point and A           | Tap a sidebar entry, a list row or a cover                     |
+| R stick click           | --                    | Volume flyout while music plays in the menus (then up / down)  |
+| R stick left / right    | --                    | Previous / next track while music plays in the menus           |
+| R stick down            | --                    | Play / pause while music plays in the menus                    |
 
 During playback: **A** pause / resume, **Left** back 10 s, **Right** forward 30 s
 (presses add up: Right three times = +90 s), **Y** (Wii Remote: 2) audio &
@@ -279,6 +322,11 @@ it's more than 3 s in. Now Playing shows the track number and what's next.
 ```text
 SD:/
 ├── wiiu/
+│   ├── environments/aroma/
+│   │   ├── modules/
+│   │   │   └── homebrew_audiobridge.wms   (downloaded by Ufin)
+│   │   └── plugins/
+│   │       └── ufin_background_music.wps.disabled
 │   └── apps/
 │       └── ufin/
 │           ├── ufin.wuhb
@@ -353,6 +401,12 @@ Built with WUT/devkitPro and tested on real Wii U hardware.
 After `make`, `tools/check_wiiu_build.sh` checks the objects for thread-local
 storage, which the Wii U's RPX format can't hold (elf2rpl then fails with
 "Unsupported relocation type").
+
+### Making a release ZIP
+
+Build Ufin, and `make package` in [Ufin-BGM](https://github.com/antu2010/Ufin-BGM). Then
+`tools/package_release.sh <folder holding Ufin-BGM>` writes `dist/Ufin-v<version>.zip`, with the plugin switched
+off. The options are described at the top of the script.
 
 ### Testing in Cemu
 

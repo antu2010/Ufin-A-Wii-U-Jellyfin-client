@@ -45,6 +45,15 @@ public:
     // set when a texture is returned.
     Handle get(const std::string& path, int maxW, int maxH, float* aspect = nullptr);
 
+    // Main thread. Like get(), but the texture is a blurred copy of the picture (a few passes of a box blur, worked out once
+    // on the worker thread right after decoding, then kept like any other cached texture: asking again is a map lookup).
+    // `size` is the longest side of the small image that is blurred: it is meant to be stretched over a big area (the back
+    // of the opened album sleeve), so it is small -- cheap to compute, cheap to keep, and the stretch only softens it more.
+    Handle getBlurred(const std::string& path, int size, float* aspect = nullptr);
+
+    // Blurs RGBA8 pixels in place (3 passes of a separable box blur of `radius`; alpha becomes opaque). Exposed for tests.
+    static void blur(std::vector<uint8_t>& rgba, int width, int height, int radius);
+
     // Main thread, once per frame after drawing: uploads up to maxUploads
     // finished images and evicts beyond the limit.
     void pump(int maxUploads = 2);
@@ -71,6 +80,8 @@ private:
         Handle tex = 0;
         int maxW = 0, maxH = 0;
         int width = 0, height = 0;
+        std::string source;          // blurred entries: the real path to fetch (the key carries a suffix); "" = the key itself
+        int blurRadius = 0;          // > 0: blur the decoded pixels (see getBlurred)
         bool hasColour = false;      // a usable dominant colour was found at decode time
         uint32_t colour = 0;         // 0xRRGGBB
         std::vector<uint8_t> pixels; // Decoded, waiting for upload

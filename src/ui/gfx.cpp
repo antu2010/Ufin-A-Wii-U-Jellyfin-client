@@ -3,6 +3,10 @@
 #include "layout.h"
 #include "glass_core.h"
 #include "gpu_image.h"
+#include "../input.h"
+#include <gx2/display.h>
+#include <gx2/state.h>
+#include <proc_ui/procui.h>
 
 #include <coreinit/debug.h>
 #include "../ufin_log.h" // OSReport -> also the SD-card log file (see ufin_log.h)
@@ -99,7 +103,18 @@ void useSnapshot(SnapshotTarget& t, GX2ColorBuffer* buffer) {
     setGlassBlurTexture((g_snapStage >= 3 && t.blurLevels > 0) ? t.blur[t.blurLevels - 1] : 0);
 }
 
+void drawPointer() {
+    const input::Pointer p = input::pointer();
+    if (p.shown) drawHand(p.x, p.y, p.player, p.down);
+}
+
 } // namespace
+
+// Leaving the foreground (HOME menu) takes the display's memory away: the GPU must have finished drawing first.
+static uint32_t finishDrawing(void*) {
+    GX2DrawDone();
+    return 0;
+}
 
 bool Gfx::init() {
     if (ready_) return true;
@@ -141,6 +156,9 @@ bool Gfx::init() {
     }
     lastTime_ = (uint64_t)OSGetSystemTime();
     ready_ = true;
+    // (the order of callbacks against libwhb's own, priority 100, is not documented: one on each side of it)
+    ProcUIRegisterCallback(PROCUI_CALLBACK_RELEASE, finishDrawing, nullptr, 1);
+    ProcUIRegisterCallback(PROCUI_CALLBACK_RELEASE, finishDrawing, nullptr, 1000);
     OSReport("Ufin: GX2 + ImGui %s ready\n", ImGui::GetVersion());
     return true;
 }
@@ -241,10 +259,14 @@ void Gfx::frame(const std::function<void()>& build,
     ImGui_ImplGX2_NewFrame();
     ImGui::NewFrame();
     if (build) build();
+    drawPointer();
     if (crt_) drawCrtOverlay(ImGui::GetTime());
     ImGui::Render();
 
     WHBGfxBeginRender();
+    // The last frame may still be drawing (see below); the vertex buffer about to be refilled is shared. BeginRender has
+    // waited for that frame to reach the screen, so this returns at once.
+    GX2DrawDone();
     WHBGfxBeginRenderTV();
     if (underlay) {
         WHBGfxClearColor(0.0f, 0.0f, 0.0f, 1.0f);
@@ -256,7 +278,32 @@ void Gfx::frame(const std::function<void()>& build,
     WHBGfxFinishRenderTV();
     // The GamePad shows the same picture, scaled by the copy.
     GX2CopyColorBufferToScanBuffer(tv, GX2_SCAN_TARGET_DRC);
-    WHBGfxFinishRender();
+    if (underlay || !overlap_) {
+        WHBGfxFinishRender(); // (over video: the player reuses its textures as soon as we return, so wait)
+        return;
+    }
+    // WHBGfxFinishRender without its wait for the GPU: the next frame is put together while this one is drawn, instead of
+    // the two taking turns (which does not fit in 1/60 s on a busy screen). Anything that changes or frees what the GPU
+    // may still be reading waits first: here above, and updateTexture / releaseTexture.
+    GX2SwapScanBuffers();
+    GX2Flush();
+    GX2SetTVEnable(TRUE);
+    GX2SetDRCEnable(TRUE);
+}
+
+void Gfx::overlayTV(const std::function<void()>& build) {
+    if (!ready_) return;
+    GX2ColorBuffer* tv = WHBGfxGetTVColourBuffer();
+    ImGuiIO& io = ImGui::GetIO();
+    io.DisplaySize = ImVec2(layout::SCREEN_W, layout::SCREEN_H);
+    io.DisplayFramebufferScale = ImVec2((tv ? tv->surface.width : 1280) / layout::SCREEN_W, (tv ? tv->surface.height : 720) / layout::SCREEN_H);
+    io.DeltaTime = 1.0f / 60.0f;
+    GX2DrawDone();
+    ImGui_ImplGX2_NewFrame();
+    ImGui::NewFrame();
+    build();
+    ImGui::Render();
+    ImGui_ImplGX2_RenderDrawData(ImGui::GetDrawData());
 }
 
 void Gfx::frameTvDrc(const std::function<void()>& tvBuild,
@@ -280,6 +327,7 @@ void Gfx::frameTvDrc(const std::function<void()>& tvBuild,
     lastTime_ = now;
 
     WHBGfxBeginRender();
+    GX2DrawDone(); // (see frame())
 
     // First render: TV gets the visualizer.
     io.DisplaySize = ImVec2(layout::SCREEN_W, layout::SCREEN_H);
@@ -298,6 +346,7 @@ void Gfx::frameTvDrc(const std::function<void()>& tvBuild,
     ImGui_ImplGX2_NewFrame();
     ImGui::NewFrame();
     if (tvBuild) tvBuild();
+    drawPointer();
     if (crt_) drawCrtOverlay(ImGui::GetTime());
     ImGui::Render();
     noteExtraPass(); // the GamePad pass below is the same tick (keeps the animations' frame counting right)
@@ -350,6 +399,7 @@ void Gfx::frameTvDrc(const std::function<void()>& tvBuild,
     if (refract) useSnapshot(g_drcSnap, drc); // the GamePad frame refracts its own (differently sized) buffer
     else setGlassSnapshot(0, nullptr, nullptr);
     if (drcBuild) drcBuild();
+    drawPointer();
     if (crt_) drawCrtOverlay(ImGui::GetTime());
     ImGui::Render();
 

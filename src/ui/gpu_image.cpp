@@ -2,6 +2,7 @@
 
 #include <coreinit/debug.h>
 #include "../ufin_log.h" // OSReport -> also the SD-card log file (see ufin_log.h)
+#include <gx2/event.h>
 #include <gx2/mem.h>
 #include <gx2/registers.h>
 #include <gx2/shaders.h>
@@ -234,6 +235,7 @@ bool updateTexture(uint64_t handle, const uint8_t* rgba, int width, int height) 
     // Never write a differently-sized image into this surface.
     if ((uint32_t)width != surf.width || (uint32_t)height != surf.height) return false;
 
+    GX2DrawDone(); // (the last frame may still be drawing with it)
     // Exactly uploadTexture()'s write path: lock, row copy honouring the
     // surface pitch, unlock, invalidate the GPU's texture cache.
     uint8_t* dst = (uint8_t*)GX2RLockSurfaceEx(&surf, 0, GX2R_RESOURCE_BIND_NONE);
@@ -250,6 +252,7 @@ bool updateTexture(uint64_t handle, const uint8_t* rgba, int width, int height) 
 void releaseTexture(uint64_t handle) {
     GpuImage* img = (GpuImage*)(uintptr_t)handle;
     if (!img) return;
+    GX2DrawDone(); // (the last frame may still be drawing with it)
     GX2RDestroySurfaceEx(&img->Texture.surface, GX2R_RESOURCE_BIND_NONE);
     delete img;
 }

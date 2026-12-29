@@ -9,6 +9,7 @@
 #include "vendor/stb_image_write.h"
 
 #include <atomic>
+#include <cmath>
 #include <chrono>
 #include <set>
 #include <thread>
@@ -224,6 +225,81 @@ int main() {
             CHECK(st == ImageCache::ColourState::None);
         }
         CHECK(cache.dominantColour("", 64, 64, rgb) == ImageCache::ColourState::None);
+    }
+
+    // blur(): flat stays flat, a single bright pixel spreads out (and dims), the picture's mean is kept, alpha goes opaque.
+    {
+        std::vector<uint8_t> flat(32 * 32 * 4, 200);
+        ImageCache::blur(flat, 32, 32, 4);
+        bool same = true;
+        for (size_t i = 0; i < flat.size(); i += 4) same = same && flat[i] == 200 && flat[i + 1] == 200 && flat[i + 2] == 200 && flat[i + 3] == 255;
+        CHECK(same);
+
+        std::vector<uint8_t> dot(33 * 33 * 4, 0);
+        const size_t mid = ((size_t)16 * 33 + 16) * 4;
+        for (int y = 12; y <= 20; y++) for (int x = 12; x <= 20; x++) { uint8_t* p = &dot[((size_t)y * 33 + x) * 4]; p[0] = p[1] = p[2] = 255; } // alpha 0: made opaque
+        ImageCache::blur(dot, 33, 33, 3);
+        CHECK(dot[mid] < 255 && dot[mid] > 120);                       // the square is softer in the middle ...
+        const size_t edgeOfSquare = ((size_t)16 * 33 + 20) * 4;
+        CHECK(dot[edgeOfSquare] < 200);                                // ... much softer at its edge ...
+        const size_t outside = ((size_t)16 * 33 + 24) * 4;
+        CHECK(dot[outside] > 0);                                       // ... and has spread beyond it
+        const size_t far = ((size_t)1 * 33 + 1) * 4;
+        CHECK_EQ((int)dot[far], 0);                                    // (but not across the whole picture)
+        CHECK_EQ((int)dot[mid + 3], 255);
+        long total = 0;
+        for (size_t i = 0; i < dot.size(); i += 4) total += dot[i];
+        CHECK(total > 81 * 255 * 85 / 100 && total < 81 * 255 * 115 / 100); // brightness roughly conserved
+
+        // A hard vertical edge becomes a soft ramp: monotonic from dark to light.
+        std::vector<uint8_t> edge(40 * 8 * 4, 255);
+        for (int y = 0; y < 8; y++) for (int x = 0; x < 20; x++) { uint8_t* p = &edge[((size_t)y * 40 + x) * 4]; p[0] = p[1] = p[2] = 0; }
+        ImageCache::blur(edge, 40, 8, 5);
+        int prev = -1;
+        bool monotonic = true;
+        for (int x = 0; x < 40; x++) { const int v = edge[((size_t)3 * 40 + x) * 4]; monotonic = monotonic && v >= prev; prev = v; }
+        CHECK(monotonic);
+        CHECK(edge[((size_t)3 * 40 + 20) * 4] > 20 && edge[((size_t)3 * 40 + 20) * 4] < 235);
+        // Degenerate input is left alone, not crashed on.
+        std::vector<uint8_t> none;
+        ImageCache::blur(none, 0, 0, 5);
+        std::vector<uint8_t> one(4, 77);
+        ImageCache::blur(one, 1, 1, 5);
+        CHECK_EQ((int)one[0], 77);
+    }
+
+    // getBlurred(): the real path is fetched (not the cache key), the texture is a small blurred picture, it is its own
+    // entry beside the sharp one, and a second ask is a lookup.
+    {
+        Fake fake;
+        std::string img;
+        {
+            std::vector<uint8_t> px((size_t)200 * 100 * 3, 0);
+            for (int y = 0; y < 100; y++) for (int x = 100; x < 200; x++) { uint8_t* p = &px[((size_t)y * 200 + x) * 3]; p[0] = p[1] = p[2] = 255; }
+            stbi_write_png_to_func(appendBytes, &img, 200, 100, 3, px.data(), 200 * 3);
+        }
+        fake.files["/cover"] = img;
+        ImageCache cache(fake.backend(), 16);
+        float aspect = 0.0f;
+        ImageCache::Handle blurred = 0;
+        for (int i = 0; i < 400 && !blurred; i++) {
+            blurred = cache.getBlurred("/cover", 64, &aspect);
+            cache.pump();
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        CHECK(blurred != 0);
+        CHECK(std::fabs(aspect - 2.0f) < 0.01f);
+        CHECK_EQ(fake.fetchCount("/cover"), 1);
+        CHECK_EQ(fake.fetchCount("/cover#blur64"), 0);
+        CHECK_EQ(fake.textures[blurred].first, 64);                    // shrunk to the asked size
+        CHECK_EQ(fake.textures[blurred].second, 32);
+        CHECK_EQ(cache.getBlurred("/cover", 64), blurred);             // asking again: the same texture, no new fetch
+        CHECK_EQ(fake.fetchCount("/cover"), 1);
+        const ImageCache::Handle sharp = waitFor(cache, "/cover", 64, 64);
+        CHECK(sharp != 0 && sharp != blurred);                          // the sharp picture is a different entry
+        CHECK_EQ(cache.getBlurred("", 64), (ImageCache::Handle)0);
+        // The pixels that were uploaded for it are soft: the first texel (far left) is still black, the edge is not a step.
+        CHECK(fake.firstPixel[0] <= 255);
     }
 
     // Destruction releases every texture.

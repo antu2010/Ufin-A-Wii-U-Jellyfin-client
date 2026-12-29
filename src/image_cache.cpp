@@ -59,6 +59,60 @@ ImageCache::Handle ImageCache::get(const std::string& path, int maxW, int maxH, 
     return 0;
 }
 
+ImageCache::Handle ImageCache::getBlurred(const std::string& path, int size, float* aspect) {
+    if (path.empty()) return 0;
+    const std::string key = path + "#blur" + std::to_string(size);
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = entries_.find(key);
+    if (it == entries_.end()) {
+        Entry e;
+        e.maxW = size;
+        e.maxH = size;
+        e.source = path;
+        e.blurRadius = std::max(2, size / 16);
+        e.lastUsed = frame_;
+        e.queuedAt = frame_;
+        entries_.emplace(key, std::move(e));
+        wake_.notify_one();
+        return 0;
+    }
+    Entry& e = it->second;
+    e.lastUsed = frame_;
+    if (e.state == State::Ready) {
+        if (aspect && e.height > 0) *aspect = (float)e.width / (float)e.height;
+        return e.tex;
+    }
+    return 0;
+}
+
+void ImageCache::blur(std::vector<uint8_t>& rgba, int w, int h, int radius) {
+    if (w <= 0 || h <= 0 || radius <= 0 || rgba.size() < (size_t)w * (size_t)h * 4) return;
+    std::vector<uint8_t> tmp(rgba.size(), 255);
+    std::vector<uint32_t> prefix((size_t)std::max(w, h) + 1);
+    // One pass of a box blur along rows or columns, with running sums (cost independent of the radius). Near an edge the
+    // window shrinks, so the edge pixels keep their own colour instead of fading to black.
+    auto pass = [&](const uint8_t* src, uint8_t* dst, bool horizontal) {
+        const int len = horizontal ? w : h, lines = horizontal ? h : w;
+        for (int c = 0; c < 3; c++) {
+            for (int l = 0; l < lines; l++) {
+                auto at = [&](int i) { return horizontal ? ((size_t)l * w + i) * 4 + c : ((size_t)i * w + l) * 4 + c; };
+                prefix[0] = 0;
+                for (int i = 0; i < len; i++) prefix[(size_t)i + 1] = prefix[(size_t)i] + src[at(i)];
+                for (int i = 0; i < len; i++) {
+                    const int a = std::max(0, i - radius), b = std::min(len - 1, i + radius);
+                    const uint32_t n = (uint32_t)(b - a + 1);
+                    dst[at(i)] = (uint8_t)((prefix[(size_t)b + 1] - prefix[(size_t)a] + n / 2) / n); // (rounded: no slow darkening)
+                }
+            }
+        }
+    };
+    for (int k = 0; k < 3; k++) { // three box passes approximate a gaussian
+        pass(rgba.data(), tmp.data(), true);
+        pass(tmp.data(), rgba.data(), false);
+    }
+    for (size_t i = 3; i < rgba.size(); i += 4) rgba[i] = 255;
+}
+
 ImageCache::ColourState ImageCache::dominantColour(const std::string& path, int maxW, int maxH, uint32_t& rgb) {
     if (path.empty()) return ColourState::None;
     std::lock_guard<std::mutex> lock(mutex_);
@@ -179,14 +233,16 @@ void ImageCache::workerLoop() {
             continue;
         }
         const std::string path = pick->first;
-        const int maxW = pick->second.maxW, maxH = pick->second.maxH;
+        const std::string fetchPath = pick->second.source.empty() ? path : pick->second.source;
+        const int maxW = pick->second.maxW, maxH = pick->second.maxH, blurRadius = pick->second.blurRadius;
         pick->second.state = State::Loading;
         lock.unlock();
 
         std::string bytes;
         std::vector<uint8_t> rgba;
         int w = 0, h = 0;
-        bool ok = backend_.fetch && backend_.fetch(path, bytes) && decode(bytes, maxW, maxH, rgba, w, h, maxSide_);
+        bool ok = backend_.fetch && backend_.fetch(fetchPath, bytes) && decode(bytes, maxW, maxH, rgba, w, h, maxSide_);
+        if (ok && blurRadius > 0) blur(rgba, w, h, blurRadius); // (a small picture: well under a millisecond of work)
         // The dominant colour, from the pixels we already have (a coarse grid: a few thousand samples), here on
         // the worker so the render loop never pays for it.
         bool hasColour = false;
